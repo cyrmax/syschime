@@ -1,13 +1,62 @@
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::TryStreamExt;
-use zbus::{Connection, MatchRule, Message, MessageStream, connection::Builder, message::Type};
+use zbus::{
+    Connection, DBusError, MatchRule, Message, MessageStream, connection::Builder, message::Type,
+};
 
 const DBUS: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const OWNER_CHANGED: &str = "NameOwnerChanged";
 const TIMEOUT: Duration = Duration::from_secs(8);
+
+/// A failed read that may succeed on a later service or object update.
+pub fn transient(error: &zbus::Error) -> bool {
+    let name = match error {
+        zbus::Error::InputOutput(error) => return error.kind() == ErrorKind::TimedOut,
+        zbus::Error::MethodError(name, ..) => name.as_str(),
+        zbus::Error::FDO(error) => {
+            if let zbus::fdo::Error::ZBus(error) = error.as_ref() {
+                return transient(error);
+            }
+            return transient_name(error.name().as_str());
+        }
+        zbus::Error::InterfaceNotFound => return true,
+        _ => return false,
+    };
+    transient_name(name)
+}
+
+fn transient_name(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("org.freedesktop.DBus.Error."),
+        Some(
+            "NoReply"
+                | "TimedOut"
+                | "Timeout"
+                | "ServiceUnknown"
+                | "NameHasNoOwner"
+                | "UnknownObject"
+                | "UnknownInterface"
+                | "UnknownProperty"
+                | "UnknownMethod"
+        )
+    )
+}
+
+/// Do not use a successful method reply unless it came from this generation's owner.
+pub fn verify_sender(reply: &zbus::Message, owner: &str) -> Result<()> {
+    ensure!(
+        owner.starts_with(':')
+            && reply
+                .header()
+                .sender()
+                .is_some_and(|sender| sender.as_str() == owner),
+        "D-Bus reply came from an unexpected sender"
+    );
+    Ok(())
+}
 
 pub enum Update {
     Online,
@@ -194,32 +243,90 @@ async fn daemon_call(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::process::Stdio;
 
     use tokio::{
         io::{AsyncBufReadExt, BufReader},
-        process::Command,
+        process::{Child, Command},
     };
 
     use super::*;
 
     const TEST_NAME: &str = "org.example.SyschimeTest";
 
-    #[tokio::test]
-    async fn private_bus_preserves_owner_generations_and_rejects_stale_senders() -> Result<()> {
-        tokio::time::timeout(TIMEOUT, async {
-            let mut bus = Command::new("dbus-daemon")
+    pub(crate) struct TestBus {
+        child: Child,
+        pub(crate) address: String,
+    }
+
+    impl TestBus {
+        pub(crate) async fn start() -> Result<Self> {
+            let mut child = Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
                 .context("start private test dbus-daemon")?;
             let mut address = String::new();
-            BufReader::new(bus.stdout.take().context("missing dbus-daemon stdout")?)
+            BufReader::new(child.stdout.take().context("missing dbus-daemon stdout")?)
                 .read_line(&mut address)
                 .await?;
-            let address = address.trim();
+            Ok(Self {
+                child,
+                address: address.trim().to_owned(),
+            })
+        }
+
+        pub(crate) async fn stop(mut self) -> Result<()> {
+            Ok(self.child.kill().await?)
+        }
+    }
+
+    #[test]
+    fn recognizes_retryable_rpc_errors_but_not_bus_disconnects_or_protocol_errors() -> Result<()> {
+        for error in [
+            zbus::fdo::Error::NoReply(String::new()),
+            zbus::fdo::Error::TimedOut(String::new()),
+            zbus::fdo::Error::ServiceUnknown(String::new()),
+            zbus::fdo::Error::NameHasNoOwner(String::new()),
+        ] {
+            let call = Message::method_call("/", "Test")?.build(&())?;
+            let message = Message::error(&call.header(), error.name().as_str())?.build(&())?;
+            assert!(transient(&zbus::Error::from(message)));
+            assert!(transient(&zbus::Error::FDO(Box::new(error))));
+        }
+        assert!(transient(&std::io::Error::from(ErrorKind::TimedOut).into()));
+        assert!(!transient(
+            &std::io::Error::from(ErrorKind::BrokenPipe).into()
+        ));
+        assert!(!transient(&zbus::Error::InvalidReply));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_matching_unique_reply_sender_is_valid() -> Result<()> {
+        let call = Message::method_call("/", "Test")?.build(&())?;
+        let reply = Message::method_return(&call.header())?
+            .sender(":1.42")?
+            .build(&())?;
+        assert!(verify_sender(&reply, ":1.42").is_ok());
+        assert!(verify_sender(&reply, ":1.43").is_err());
+        assert!(verify_sender(&reply, "").is_err());
+        let reply = Message::method_return(&call.header())?.build(&())?;
+        assert!(verify_sender(&reply, ":1.42").is_err());
+        let reply = Message::method_return(&call.header())?
+            .sender(DBUS)?
+            .build(&())?;
+        assert!(verify_sender(&reply, DBUS).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_bus_preserves_owner_generations_and_rejects_stale_senders() -> Result<()> {
+        tokio::time::timeout(TIMEOUT, async {
+            let bus = TestBus::start().await?;
+            let address = bus.address.as_str();
             let connect = || async { Builder::address(address)?.build().await };
             let listen = connect().await?;
             let listening_name = listen
@@ -288,7 +395,7 @@ mod tests {
             assert_eq!(monitor.owner(), first.unique_name().unwrap().as_str());
             emit(&first, None, "reacquired").await?;
             assert_signal(monitor.next().await?, "reacquired");
-            bus.kill().await?;
+            bus.stop().await?;
             Ok(())
         })
         .await

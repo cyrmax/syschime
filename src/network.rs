@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use zbus::{
     Connection, MatchRule, Message,
     message::Type,
@@ -14,7 +14,7 @@ use zbus::{
 };
 
 use crate::{
-    bus::{Service, Update},
+    bus::{Service, Update, transient, verify_sender},
     event::{Event, Tx},
 };
 
@@ -159,36 +159,25 @@ impl<'a> Reader<'a> {
         T: for<'de> zbus::zvariant::DynamicDeserialize<'de>,
         B: serde::Serialize + zbus::zvariant::DynamicType,
     {
-        let result = tokio::time::timeout(
+        let Ok(result) = tokio::time::timeout(
             Duration::from_secs(5),
             self.connection
                 .call_method(Some(self.owner), path, Some(interface), member, body),
         )
         .await
-        .with_context(|| format!("NetworkManager {interface}.{member} timed out"))?;
+        else {
+            return Ok(None);
+        };
         match result {
             Ok(message) => {
-                ensure!(
-                    message
-                        .header()
-                        .sender()
-                        .is_some_and(|sender| sender.as_str() == self.owner),
-                    "NetworkManager {interface}.{member} reply came from an unexpected sender"
-                );
+                verify_sender(&message, self.owner)
+                    .with_context(|| format!("NetworkManager {interface}.{member}"))?;
                 Ok(Some(message.body().deserialize()?))
             }
-            Err(zbus::Error::MethodError(ref name, ..))
-                if matches!(
-                    name.as_str(),
-                    "org.freedesktop.DBus.Error.UnknownObject"
-                        | "org.freedesktop.DBus.Error.UnknownInterface"
-                        | "org.freedesktop.DBus.Error.UnknownProperty"
-                        | "org.freedesktop.DBus.Error.UnknownMethod"
-                        | "org.freedesktop.DBus.Error.ServiceUnknown"
-                        | "org.freedesktop.DBus.Error.NameHasNoOwner"
-                        | "org.freedesktop.DBus.Error.NoReply"
-                        | "org.freedesktop.NetworkManager.UnknownDevice"
-                ) =>
+            Err(error)
+                if transient(&error)
+                    || matches!(&error, zbus::Error::MethodError(name, ..)
+                        if name.as_str() == "org.freedesktop.NetworkManager.UnknownDevice") =>
             {
                 Ok(None)
             }
@@ -214,6 +203,7 @@ impl<'a> Reader<'a> {
 struct Model {
     connectivity: Option<u32>,
     devices: HashMap<String, Device>,
+    devices_seeded: bool,
 }
 
 impl Model {
@@ -222,21 +212,36 @@ impl Model {
             connectivity: reader.property(ROOT, NAME, "Connectivity").await?,
             ..Self::default()
         };
-        let paths: Option<Vec<OwnedObjectPath>> =
-            reader.read(ROOT, NAME, "GetDevices", &()).await?;
-        for path in paths.into_iter().flatten() {
-            model.add_device(reader, path).await?;
-        }
+        model.seed_devices(reader).await?;
         Ok(model)
     }
 
-    async fn add_device(&mut self, reader: &Reader<'_>, path: OwnedObjectPath) -> Result<()> {
-        if !self.devices.contains_key(path.as_str())
-            && let Some(device) = Device::baseline(reader, path.as_str()).await?
+    async fn seed_devices(&mut self, reader: &Reader<'_>) -> Result<()> {
+        if self.devices_seeded {
+            return Ok(());
+        }
+        if let Some(paths) = reader
+            .read::<Vec<OwnedObjectPath>, _>(ROOT, NAME, "GetDevices", &())
+            .await?
         {
-            self.devices.insert(path.to_string(), device);
+            let mut complete = true;
+            for path in paths {
+                complete &= self.add_device(reader, path.as_str()).await?;
+            }
+            self.devices_seeded = complete;
         }
         Ok(())
+    }
+
+    async fn add_device(&mut self, reader: &Reader<'_>, path: &str) -> Result<bool> {
+        if self.devices.contains_key(path) {
+            return Ok(true);
+        }
+        let Some(device) = Device::baseline(reader, path).await? else {
+            return Ok(false);
+        };
+        self.devices.insert(path.to_owned(), device);
+        Ok(true)
     }
 
     fn connectivity_changed(&mut self, value: u32) -> Option<Event> {
@@ -263,14 +268,18 @@ impl Model {
         match (interface.as_str(), member.as_str()) {
             (NAME, "DeviceAdded") if path.as_str() == ROOT => {
                 let (device,): (OwnedObjectPath,) = message.body().deserialize()?;
-                self.add_device(reader, device).await?;
+                if !self.add_device(reader, device.as_str()).await? {
+                    self.devices_seeded = false;
+                }
             }
             (NAME, "DeviceRemoved") if path.as_str() == ROOT => {
                 let (device,): (OwnedObjectPath,) = message.body().deserialize()?;
                 self.devices.remove(device.as_str());
             }
-            (DEVICE, STATE_CHANGED) => {
-                if let Some(device) = self.devices.get_mut(path.as_str()) {
+            (DEVICE, STATE_CHANGED) if is_device_path(path.as_str()) => {
+                if self.add_device(reader, path.as_str()).await?
+                    && let Some(device) = self.devices.get_mut(path.as_str())
+                {
                     let (new, old, reason): (u32, u32, u32) = message.body().deserialize()?;
                     events.extend(device.state_changed(new, old, reason));
                 }
@@ -279,28 +288,40 @@ impl Model {
                 let body = message.body();
                 let (interface, changed, invalidated): (&str, Properties, Vec<&str>) =
                     body.deserialize()?;
-                let touches = |key| changed.contains_key(key) || invalidated.contains(&key);
-                if interface == NAME && path.as_str() == ROOT && touches("Connectivity") {
-                    if let Some(value) = reader.property(ROOT, NAME, "Connectivity").await? {
+                let mut changes = Changes {
+                    changed,
+                    invalidated,
+                };
+                let path = path.as_str();
+                if interface == NAME && path == ROOT && changes.touches("Connectivity") {
+                    if let Some(value) = changes.get(reader, ROOT, NAME, "Connectivity").await? {
                         events.extend(self.connectivity_changed(value));
                     }
-                } else if let Some(device) = self.devices.get_mut(path.as_str()) {
+                    self.seed_devices(reader).await?;
+                } else if is_device_path(path)
+                    && changes.affects_device(interface)
+                    && self.add_device(reader, path).await?
+                    && let Some(device) = self.devices.get_mut(path)
+                {
                     device
-                        .update(reader, path.as_str(), interface, touches, &mut events)
+                        .update(reader, path, interface, &mut changes, &mut events)
                         .await?;
                 } else if let Some((index, spec)) = CONFIGS
                     .iter()
                     .enumerate()
-                    .find(|(_, spec)| spec.interface == interface && touches(spec.property))
+                    .find(|(_, spec)| spec.interface == interface && changes.touches(spec.property))
                 {
                     // A config can belong to more than one device. Read once and only
                     // if at least one device still references it.
-                    let interested =
-                        |device: &Device| device.configs[index].references(path.as_str());
+                    let interested = |device: &Device| device.configs[index].references(path);
+                    if !self.devices.values().any(interested) {
+                        self.seed_devices(reader).await?;
+                    }
                     if self.devices.values().any(interested)
-                        && let Some(value) = spec.read(reader, path.as_str()).await?
+                        && let Some(value) =
+                            changes.read(reader, path, interface, spec.property).await?
                     {
-                        let value = Arc::new(value);
+                        let value = Arc::new(spec.decode(value)?);
                         for device in self
                             .devices
                             .values_mut()
@@ -318,6 +339,66 @@ impl Model {
             _ => {}
         }
         Ok(events)
+    }
+}
+
+fn is_device_path(path: &str) -> bool {
+    path.strip_prefix(DEVICES)
+        .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+struct Changes<'a> {
+    changed: Properties,
+    invalidated: Vec<&'a str>,
+}
+
+impl Changes<'_> {
+    fn touches(&self, key: &str) -> bool {
+        self.changed.contains_key(key) || self.invalidated.contains(&key)
+    }
+
+    fn affects_device(&self, interface: &str) -> bool {
+        match interface {
+            WIRED => self.touches("Carrier"),
+            WIFI => self.touches("ActiveAccessPoint"),
+            DEVICE => CONFIGS.iter().any(|spec| self.touches(spec.reference)),
+            _ => false,
+        }
+    }
+
+    async fn read(
+        &mut self,
+        reader: &Reader<'_>,
+        path: &str,
+        interface: &str,
+        key: &str,
+    ) -> Result<Option<OwnedValue>> {
+        if let Some(value) = self.changed.remove(key) {
+            Ok(Some(value))
+        } else if self.invalidated.contains(&key) {
+            reader
+                .read(path, PROPERTIES, "Get", &(interface, key))
+                .await
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn get<T>(
+        &mut self,
+        reader: &Reader<'_>,
+        path: &str,
+        interface: &str,
+        key: &str,
+    ) -> Result<Option<T>>
+    where
+        T: TryFrom<OwnedValue, Error = zbus::zvariant::Error>,
+    {
+        self.read(reader, path, interface, key)
+            .await?
+            .map(T::try_from)
+            .transpose()
+            .with_context(|| format!("decode NetworkManager {key}"))
     }
 }
 
@@ -407,23 +488,25 @@ impl Device {
         reader: &Reader<'_>,
         path: &str,
         interface: &str,
-        touches: impl Fn(&'static str) -> bool,
+        changes: &mut Changes<'_>,
         events: &mut Vec<Event>,
     ) -> Result<()> {
-        if interface == WIRED && self.wired && touches("Carrier") {
-            if let Some(present) = reader.property(path, WIRED, "Carrier").await? {
+        if interface == WIRED && self.wired {
+            if let Some(present) = changes.get(reader, path, WIRED, "Carrier").await? {
                 events.extend(self.carrier_changed(present));
             }
-        } else if interface == WIFI && self.wifi && touches("ActiveAccessPoint") {
-            if let Some(reference) = reader.property(path, WIFI, "ActiveAccessPoint").await?
+        } else if interface == WIFI && self.wifi {
+            if let Some(reference) = changes.get(reader, path, WIFI, "ActiveAccessPoint").await?
                 && let Some(change) = self.access_point_changed(reference)
             {
                 let event = match change {
                     Association::Associated(ap) => {
-                        let ssid: Option<Vec<u8>> =
-                            reader.property(ap.as_str(), AP, "Ssid").await?;
-                        let bssid: Option<String> =
-                            reader.property(ap.as_str(), AP, "HwAddress").await?;
+                        let mut properties: Properties = reader
+                            .read(ap.as_str(), PROPERTIES, "GetAll", &(AP,))
+                            .await?
+                            .unwrap_or_default();
+                        let ssid: Option<Vec<u8>> = take(&mut properties, "Ssid")?;
+                        let bssid: Option<String> = take(&mut properties, "HwAddress")?;
                         let mut body = format!("{}: {}", self.name, ssid_label(ssid.as_deref()));
                         if let Some(bssid) = bssid.filter(|address| !address.is_empty()) {
                             body.push_str(&format!(" ({bssid})"));
@@ -440,9 +523,7 @@ impl Device {
             }
         } else if interface == DEVICE {
             for (config, spec) in self.configs.iter_mut().zip(CONFIGS) {
-                if touches(spec.reference)
-                    && let Some(reference) = reader.property(path, DEVICE, spec.reference).await?
-                {
+                if let Some(reference) = changes.get(reader, path, DEVICE, spec.reference).await? {
                     events.extend(
                         config
                             .set_reference(reader, spec, &self.name, reference)
@@ -526,6 +607,7 @@ fn ssid_label(bytes: Option<&[u8]>) -> String {
 struct Config {
     path: Option<OwnedObjectPath>,
     value: Option<Arc<ConfigValue>>,
+    pending: bool,
 }
 
 #[derive(PartialEq)]
@@ -544,27 +626,31 @@ impl ConfigSpec {
     }
 
     async fn read(self, reader: &Reader<'_>, path: &str) -> Result<Option<ConfigValue>> {
+        reader
+            .read(path, PROPERTIES, "Get", &(self.interface, self.property))
+            .await?
+            .map(|value| self.decode(value))
+            .transpose()
+    }
+
+    fn decode(self, value: OwnedValue) -> Result<ConfigValue> {
         if self.property == "AddressData" {
-            let addresses: Option<Vec<Properties>> =
-                reader.property(path, self.interface, self.property).await?;
-            addresses
-                .map(|rows| {
-                    rows.into_iter()
-                        .map(|mut row| {
-                            let address: String = take(&mut row, "address")?
-                                .context("NetworkManager address is missing")?;
-                            let prefix: u32 = take(&mut row, "prefix")?
-                                .context("NetworkManager address prefix is missing")?;
-                            Ok((address.parse()?, prefix))
-                        })
-                        .collect::<Result<_>>()
-                        .map(ConfigValue::Addresses)
+            let rows =
+                Vec::<Properties>::try_from(value).context("decode NetworkManager AddressData")?;
+            rows.into_iter()
+                .map(|mut row| {
+                    let address: String =
+                        take(&mut row, "address")?.context("NetworkManager address is missing")?;
+                    let prefix: u32 = take(&mut row, "prefix")?
+                        .context("NetworkManager address prefix is missing")?;
+                    Ok((address.parse()?, prefix))
                 })
-                .transpose()
+                .collect::<Result<_>>()
+                .map(ConfigValue::Addresses)
         } else {
-            let options: Option<Properties> =
-                reader.property(path, self.interface, self.property).await?;
-            Ok(options.map(|map| ConfigValue::Dhcp(Some(map))))
+            let options =
+                Properties::try_from(value).context("decode NetworkManager DHCP options")?;
+            Ok(ConfigValue::Dhcp(Some(options)))
         }
     }
 }
@@ -583,15 +669,21 @@ impl Config {
         device: &str,
         path: OwnedObjectPath,
     ) -> Result<Vec<Event>> {
-        self.path = non_root(path);
+        let path = non_root(path);
+        if self.path == path && self.value.is_some() && !self.pending {
+            return Ok(Vec::new());
+        }
+        self.path = path;
         let value = match &self.path {
             Some(path) => spec.read(reader, path.as_str()).await?,
             None => Some(spec.empty()),
         };
+        self.pending = value.is_none();
         Ok(value.map_or_else(Vec::new, |value| self.set(device, spec, Arc::new(value))))
     }
 
     fn set(&mut self, device: &str, spec: ConfigSpec, value: Arc<ConfigValue>) -> Vec<Event> {
+        self.pending = false;
         let mut events = Vec::new();
         match (self.value.as_deref(), value.as_ref()) {
             (Some(ConfigValue::Addresses(old)), ConfigValue::Addresses(new)) => {
@@ -636,7 +728,123 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::bus::tests::TestBus;
+
+    const TEST_DEVICE: &str = "/org/freedesktop/NetworkManager/Devices/1";
+
+    #[derive(Default)]
+    struct TestManager {
+        connectivity_reads: Arc<AtomicUsize>,
+        device_reads: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager")]
+    impl TestManager {
+        #[zbus(property(emits_changed_signal = "invalidates"))]
+        fn connectivity(&self) -> zbus::fdo::Result<u32> {
+            if self.connectivity_reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(4)
+            } else {
+                Err(zbus::fdo::Error::NoReply("test property failure".into()))
+            }
+        }
+
+        fn get_devices(&self) -> zbus::fdo::Result<Vec<OwnedObjectPath>> {
+            if self.device_reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err(zbus::fdo::Error::NoReply("test baseline failure".into()))
+            } else {
+                Ok(vec![OwnedObjectPath::try_from(TEST_DEVICE).unwrap()])
+            }
+        }
+    }
+
+    struct TestDevice;
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Device")]
+    impl TestDevice {
+        #[zbus(property)]
+        fn interface(&self) -> &str {
+            "test0"
+        }
+
+        #[zbus(property)]
+        fn device_type(&self) -> u32 {
+            1
+        }
+    }
+
+    fn connectivity_signal(value: Option<u32>) -> Result<Message> {
+        let changed: Properties = value
+            .map(|value| ("Connectivity".into(), value.into()))
+            .into_iter()
+            .collect();
+        let invalidated = if value.is_none() {
+            vec!["Connectivity"]
+        } else {
+            vec![]
+        };
+        Ok(Message::signal(ROOT, PROPERTIES, CHANGED)?.build(&(NAME, changed, invalidated))?)
+    }
+
+    #[tokio::test]
+    async fn transient_inventory_and_property_errors_recover_on_relevant_signals() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let bus = TestBus::start().await?;
+            let manager = TestManager::default();
+            let connectivity_reads = Arc::clone(&manager.connectivity_reads);
+            let device_reads = Arc::clone(&manager.device_reads);
+            let owner = zbus::connection::Builder::address(bus.address.as_str())?
+                .serve_at(ROOT, manager)?
+                .serve_at(TEST_DEVICE, TestDevice)?
+                .name(NAME)?
+                .build()
+                .await?;
+            let connection = zbus::connection::Builder::address(bus.address.as_str())?
+                .build()
+                .await?;
+            let reader = Reader {
+                connection: &connection,
+                owner: owner.unique_name().unwrap().as_str(),
+            };
+
+            let mut model = Model::baseline(&reader).await?;
+            assert!(!model.devices_seeded);
+            assert!(model.devices.is_empty());
+            assert_eq!(device_reads.load(Ordering::Relaxed), 1);
+
+            let portal = model
+                .on_signal(&reader, &connectivity_signal(Some(2))?)
+                .await?;
+            assert_eq!(portal[0].body, "Captive portal detected");
+            assert!(model.devices_seeded);
+            assert!(model.devices.contains_key(TEST_DEVICE));
+            assert_eq!(device_reads.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                connectivity_reads.load(Ordering::Relaxed),
+                1,
+                "typed changes must not use Get"
+            );
+
+            let unavailable = model
+                .on_signal(&reader, &connectivity_signal(None)?)
+                .await?;
+            assert!(unavailable.is_empty());
+            assert_eq!(connectivity_reads.load(Ordering::Relaxed), 2);
+            let disconnected = model
+                .on_signal(&reader, &connectivity_signal(Some(1))?)
+                .await?;
+            assert_eq!(disconnected[0].body, "No network connectivity");
+            assert_eq!(device_reads.load(Ordering::Relaxed), 2);
+            assert_eq!(connectivity_reads.load(Ordering::Relaxed), 2);
+            bus.stop().await?;
+            Ok(())
+        })
+        .await
+        .context("private NetworkManager test timed out")?
+    }
 
     fn device() -> Device {
         Device {
@@ -719,6 +927,29 @@ mod tests {
             model.connectivity_changed(4).unwrap().body,
             "Full network connectivity"
         );
+    }
+
+    #[test]
+    fn config_updates_decode_address_and_lease_variants() -> Result<()> {
+        use zbus::zvariant::{Str, Value};
+
+        let rows: Vec<Properties> = vec![HashMap::from([
+            ("address".into(), Str::from("2001:db8::1").into()),
+            ("prefix".into(), 64_u32.into()),
+        ])];
+        let value = CONFIGS[1].decode(OwnedValue::try_from(Value::from(rows))?)?;
+        let ConfigValue::Addresses(addresses) = value else {
+            panic!("expected IP address data")
+        };
+        assert_eq!(addresses, BTreeSet::from([("2001:db8::1".parse()?, 64)]));
+
+        let options: Properties = HashMap::from([("expiry".into(), 110_u32.into())]);
+        let value = CONFIGS[2].decode(OwnedValue::from(options))?;
+        let ConfigValue::Dhcp(Some(options)) = value else {
+            panic!("expected DHCP options")
+        };
+        assert_eq!(u32::try_from(&options["expiry"])?, 110);
+        Ok(())
     }
 
     #[test]
