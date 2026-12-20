@@ -7,8 +7,6 @@ makedepends=('cargo' 'pkgconf')
 
 # BEGIN LOCAL
 pkgname=syschime
-# Keep an external BUILDDIR separate from both the checkout and the AUR recipe.
-pkgbase=syschime-local
 _source_dir=$(realpath -e -- "$startdir/../..") || exit 1
 pkgver=$(awk '
   /^\[package\]$/ { in_package = 1; next }
@@ -20,25 +18,55 @@ if [[ ! $pkgver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
-# Check the paths before makepkg can clean anything, including via symlinks.
-_local_build_root=$BUILDDIR
-if [[ ! $BUILDDIR -ef $startdir ]]; then
-  _local_build_root+=/$pkgbase
-fi
-for _local_dir in src pkg; do
-  _local_path=$(realpath -m -- "$_local_build_root/$_local_dir") || exit 1
-  case "$_local_path/" in
-    "$startdir/$_local_dir/"|"$_source_dir/target/"*) ;;
-    "$_source_dir/"*)
-      printf 'makepkg build directory overlaps the syschime checkout: %s\n' "$_local_path" >&2
-      exit 1 ;;
+_guard_local_build_path() {
+  local path
+  path=$(realpath -m -- "$1") || exit 1
+  case "$path/" in
+    "$startdir/src/"|"$startdir/pkg/"|"$_source_dir/target/"*) return ;;
+    "$_source_dir/"*) _reject_build_path "$path" ;;
   esac
-  if [[ $_source_dir/ == "$_local_path/"* ]]; then
-    printf 'makepkg build directory contains the syschime checkout: %s\n' "$_local_path" >&2
-    exit 1
+  if [[ $_source_dir/ == "${path%/}/"* ]]; then
+    _reject_build_path "$path"
   fi
-done
+}
 # END LOCAL
+
+_reject_build_path() {
+  printf 'Unsafe makepkg build path: %s. Choose a dedicated, empty BUILDDIR.\n' "$1" >&2
+  exit 1
+}
+
+# makepkg computes and may clean these paths before running prepare().
+_guard_build_root() {
+  [[ -n ${BUILDDIR:-} && -n ${startdir:-} ]] || return 0
+  local root=$BUILDDIR path external=0
+  if [[ ! $BUILDDIR -ef $startdir ]]; then
+    external=1
+    root+=/${pkgbase:-$pkgname}
+  fi
+
+  for path in "$root" "$root/src" "$root/pkg"; do
+    if [[ -L $path || ( -e $path && ! -d $path ) ]]; then
+      _reject_build_path "$path"
+    fi
+  done
+  if [[ -n $_source_dir ]]; then
+    _guard_local_build_path "$root/src"
+    _guard_local_build_path "$root/pkg"
+  fi
+  # A default AUR recipe directory may itself be a Git checkout. An external
+  # build root must not look like a project checkout.
+  if (( external )); then
+    for path in "$root"/{Cargo.toml,Cargo.lock,Makefile,PKGBUILD,.git,.hg,.svn}; do
+      if [[ -e $path || -L $path ]]; then
+        _reject_build_path "$path"
+      fi
+    done
+  elif [[ -e $root/Cargo.toml || -L $root/Cargo.toml ]]; then
+    _reject_build_path "$root/Cargo.toml"
+  fi
+}
+_guard_build_root
 
 pkgrel=1
 pkgdesc='Monitor Linux hardware, network and battery changes and report them through desktop notifications or scripts'
@@ -80,6 +108,7 @@ check() {
 
 package() {
   _enter_source
+  export RUSTUP_TOOLCHAIN=stable
   make install-files SYSCHIME_BIN="$srcdir/target/$CARCH-unknown-linux-gnu/release/syschime" \
     PREFIX=/usr DESTDIR="$pkgdir" SYSTEMD_USER_UNIT_DIR=/usr/lib/systemd/user
 }

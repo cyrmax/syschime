@@ -4,10 +4,11 @@
 set -euo pipefail
 shopt -s dotglob nullglob
 
-if (( $# != 3 )); then
+usage() {
   printf 'Usage: bash packaging/arch/compare-aur.sh EXPORT_DIR STABLE_CHECKOUT GIT_CHECKOUT\n' >&2
+  printf '   or: bash packaging/arch/compare-aur.sh --package {syschime|syschime-git} EXPORT_DIR CHECKOUT\n' >&2
   exit 2
-fi
+}
 
 fail() {
   printf 'AUR comparison: %s\n' "$1" >&2
@@ -39,5 +40,14 @@ compare() {
   printf 'Matches: %s\n' "$checkout"
 }
 
-compare "$1/syschime" "$2"
-compare "$1/syschime-git" "$3"
+if [[ ${1:-} == --package ]]; then
+  (( $# == 4 )) || usage
+  case $2 in
+    syschime|syschime-git) compare "$3/$2" "$4" ;;
+    *) usage ;;
+  esac
+else
+  (( $# == 3 )) || usage
+  compare "$1/syschime" "$2"
+  compare "$1/syschime-git" "$3"
+fi

@@ -3,7 +3,7 @@
 
 # Releasing Syschime
 
-Only the project owner decides when to release. Pushing a version tag publishes a GitHub Release. It does **not** publish to the AUR or crates.io. Neither agents nor CI need the owner's private keys.
+Only the project owner decides when to release. Pushing a version tag as `cyrmax` publishes a GitHub Release. The workflow also checks the actor on reruns. It does **not** publish to the AUR or crates.io. Neither agents nor CI need the owner's private keys.
 
 ## Prepare a version
 
@@ -40,7 +40,7 @@ Do not move a public tag or replace released assets. Inspect the failed job and 
 
 ## Arch and AUR
 
-Use `packaging/arch/PKGBUILD` for local work. Never run `makepkg -C` from the Rust project root or point `BUILDDIR` there. `-C` removes the build's `src/` directory. Only run `makepkg` as an ordinary user.
+Use `packaging/arch/PKGBUILD` for local work. Never run `makepkg -C` from the Rust project root. With a custom `BUILDDIR`, use a dedicated build directory, **not** the parent of your source checkouts. `-C` removes the build's `src/` directory, which can resolve to `$BUILDDIR/syschime/src/`. Only run `makepkg` as an ordinary user.
 
 For AUR publication, start from a clean checkout of the released tag. Download the **uploaded** `syschime-X.Y.Z.tar.gz` from the GitHub Release, not GitHub's automatic source download. The bytes determine the checksum in the stable recipe. Verify the release first. Set `version` as above and run from the project root:
 
@@ -59,6 +59,10 @@ bash packaging/arch/compare-aur.sh "$out" /path/to/aur/syschime /path/to/aur/sys
 ```
 
 Run the same comparison on fresh clones after pushing. The check is local: it does not fetch or update either repository. AUR publication requires the maintainer's own account and SSH authorization.
+
+Do not submit a `syschime-git` update just to bump `pkgver`. The VCS recipe follows Git automatically. Publish changes only when the recipe itself needs updating. Compare it with the export from its last actual update, not the latest stable version. See the [AUR submission guidelines](https://wiki.archlinux.org/title/AUR_submission_guidelines).
+
+For a single variant, use `bash packaging/arch/compare-aur.sh --package syschime "$out" /path/to/aur/syschime` or substitute `syschime-git` and its matching export and checkout.
 
 ## crates.io
 

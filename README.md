@@ -14,7 +14,7 @@ git clone https://github.com/cyrmax/syschime.git
 cd syschime
 ```
 
-### Arch Linux
+### Arch Linux (from a project checkout)
 
 Install `base-devel` and `git`. To build, resolve missing dependencies and install from the current checkout, run this as an ordinary user:
 
@@ -48,7 +48,7 @@ To install only the binary in `~/.cargo/bin`:
 cargo install --locked --path .
 ```
 
-To stage the complete installation without writing to `/usr`, run `make install DESTDIR="$PWD/target/stage"`. With the default paths, the application files match those in the Arch package. Only pacman tracks them for upgrades and removal. Package build flags and debug symbol handling can change the binary.
+From a project checkout, run `make install DESTDIR="$PWD/target/stage"` to stage the complete installation without writing to `/usr`. With the default paths, the application files match those in the Arch package. Only pacman tracks them for upgrades and removal. Package flags and debug symbol handling can change the binary. Standard library notices come from the Rust toolchain used for each build. If your distribution stores them elsewhere, set `RUST_STD_NOTICE` to the matching `COPYRIGHT-library.html` file.
 
 ## Configure and run
 
@@ -142,8 +142,8 @@ On a real system, start in the foreground with the example hook. Check one sourc
 
 Kirill Belousov conceived Syschime and defines its requirements and release decisions. AI coding agents work on architecture, implementation, automated tests, code review and documentation under his direction. Agent reviews and automated checks do not replace testing on physical hardware.
 
-See [RELEASING.md](RELEASING.md) for version tags, release assets and the stable and Git AUR recipes. These tools are not required to build or test the application.
+See [RELEASING.md](https://github.com/cyrmax/syschime/blob/main/RELEASING.md) for version tags, release assets and the stable and Git AUR recipes. These tools are not required to build or test the application.
 
 ## License
 
-Syschime is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution and [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) for dependency licenses. The Arch packaging recipes and their helper scripts in `packaging/arch/` are separately licensed under [0BSD](packaging/arch/LICENSE). That exception does not change the license of the application they build.
+Syschime is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution and [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) for dependency licenses. Binary distributors should also include the Rust standard library notices for their toolchain, as `make install` does. The Arch packaging recipes and their helper scripts in `packaging/arch/` are separately licensed under [0BSD](https://github.com/cyrmax/syschime/blob/main/packaging/arch/LICENSE). That exception does not change the license of the application they build.

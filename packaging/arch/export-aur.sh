@@ -111,7 +111,7 @@ VCS
 for name in syschime syschime-git; do
   dir=$stage/$name
   install -m644 -- "$(dirname -- "$recipe")/LICENSE" "$dir/LICENSE"
-  LC_ALL=C makepkg -D "$dir" --printsrcinfo "BUILDDIR=$stage" "SRCDEST=$stage" \
+  LC_ALL=C makepkg -D "$dir" --printsrcinfo "BUILDDIR=$dir" "SRCDEST=$stage" \
     "PKGDEST=$stage" "LOGDEST=$stage" "SRCPKGDEST=$stage" > "$dir/.SRCINFO"
 done
 for name in syschime syschime-git; do
