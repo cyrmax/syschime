@@ -226,6 +226,69 @@ fn rejects_unknown_invalid_and_inconsistent_values() {
 }
 
 #[test]
+fn rejects_non_table_config_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("non-table.toml");
+    for (input, section) in [
+        ("sources = []", "sources"),
+        ("sources = [true, false, false, true]", "sources"),
+        ("battery = [15, 5, 100]", "battery"),
+        ("delivery = [true, '', 1]", "delivery"),
+        ("[[delivery]]\ndesktop = true", "delivery"),
+        ("battery = 100", "battery"),
+    ] {
+        fs::write(&path, input).unwrap();
+        let output = check_config(&path);
+        let report = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{input}: {report}");
+        assert!(
+            report.contains(&format!("[{section}]")) && report.contains("TOML table"),
+            "{input}: {report}"
+        );
+        assert!(!report.contains("using its default"), "{input}: {report}");
+    }
+}
+
+#[test]
+fn accepts_inline_tables_for_config_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inline.toml");
+    fs::write(
+        &path,
+        "sources = { hardware = false, network = true, bluetooth = false, power = false }\n\
+         battery = { low = 20, critical = 3, full = 90 }\n\
+         delivery = { desktop = true, script = '', timeout_seconds = 1 }\n",
+    )
+    .unwrap();
+    let output = check_config(&path);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+}
+
+#[test]
+fn rejects_arrays_instead_of_scalar_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("non-scalar.toml");
+    for (original, invalid, expected_type) in [
+        ("hardware = true", "hardware = [true]", "boolean"),
+        ("low = 15", "low = [15]", "u8"),
+        ("desktop = true", "desktop = [true]", "boolean"),
+        ("script = ''", "script = []", "string"),
+        ("script = ''", "script = ['/bin/true']", "string"),
+        ("timeout_seconds = 5", "timeout_seconds = [5]", "u32"),
+    ] {
+        fs::write(&path, EXAMPLE.replace(original, invalid)).unwrap();
+        let output = check_config(&path);
+        let report = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{invalid}: {report}");
+        assert!(
+            report.contains(invalid) && report.contains(expected_type),
+            "{invalid}: {report}"
+        );
+    }
+}
+
+#[test]
 fn missing_config_file_is_an_error_and_is_not_created() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing.toml");

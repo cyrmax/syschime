@@ -109,30 +109,37 @@ pub fn load(path: &Path, explicit: bool) -> Result<Config> {
 
 fn parse(text: &str, mut warn: impl FnMut(&str)) -> Result<Config> {
     let table = toml::from_str::<toml::Table>(text)?;
-    warn_missing(&table, &mut warn);
+    check_sections(&table, &mut warn)?;
     let config = toml::from_str::<Config>(text)?;
     config.validate()?;
     Ok(config)
 }
 
-fn warn_missing(table: &toml::Table, warn: &mut impl FnMut(&str)) {
+fn check_sections(table: &toml::Table, warn: &mut impl FnMut(&str)) -> Result<()> {
     const SECTIONS: &[(&str, &[&str])] = &[
         ("sources", &["hardware", "network", "bluetooth", "power"]),
         ("battery", &["critical", "low", "full"]),
         ("delivery", &["desktop", "script", "timeout_seconds"]),
     ];
+    // Serde can also deserialize a struct from a positional array.
+    for (name, _) in SECTIONS {
+        if let Some(value) = table.get(*name) {
+            ensure!(
+                value.is_table(),
+                "config section [{name}] must be a TOML table, found {}",
+                value.type_str()
+            );
+        }
+    }
     for (name, keys) in SECTIONS {
-        let section = match table.get(*name) {
-            None => None,
-            Some(toml::Value::Table(section)) => Some(section),
-            Some(_) => continue,
-        };
+        let section = table.get(*name).and_then(toml::Value::as_table);
         for key in *keys {
             if !section.is_some_and(|section| section.contains_key(*key)) {
                 warn(&format!("{name}.{key}"));
             }
         }
     }
+    Ok(())
 }
 
 impl Config {
