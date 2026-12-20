@@ -88,7 +88,7 @@ class PrepareTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
-    def test_metadata_binary_and_verified_toolchain_copyright_may_differ(self):
+    def test_metadata_binary_and_verified_toolchain_licenses_may_differ(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         stage, package = root / "stage", root / "package"
         files = (
@@ -108,16 +108,23 @@ class ManifestTests(unittest.TestCase):
                 path.chmod(0o755 if file == files[0] else 0o644)
         for metadata in (".BUILDINFO", ".MTREE", ".PKGINFO"):
             (package / metadata).write_text(metadata)
-        copyright_path = "usr/share/licenses/syschime/COPYRIGHT-library.html"
+        toolchain_files = ("COPYRIGHT-library.html", "Unicode-3.0.txt")
+        license_dir = Path("usr/share/licenses/syschime")
+
+        def reference(directory, name):
+            return root / f"{directory.name}-{name}"
+
         for directory in (stage, package):
-            contents = f"{directory.name} toolchain copyright"
-            (root / f"{directory.name}.html").write_text(contents)
-            (directory / copyright_path).write_text(contents)
-            (directory / copyright_path).chmod(0o644)
+            for name in toolchain_files:
+                contents = f"{directory.name} toolchain {name}"
+                reference(directory, name).write_text(contents)
+                installed = directory / license_dir / name
+                installed.write_text(contents)
+                installed.chmod(0o644)
 
         def manifest_result(directory, *args):
             return run("bash", TOOLS / "install-manifest.sh", directory,
-                       root / f"{directory.name}.html", *args, cwd=root)
+                       *(reference(directory, name) for name in toolchain_files), *args, cwd=root)
 
         def manifest(directory, *args):
             result = manifest_result(directory, *args)
@@ -125,18 +132,20 @@ class ManifestTests(unittest.TestCase):
             return result.stdout
 
         expected = manifest(stage)
-        self.assertIn(f"f 644 {copyright_path}", expected.splitlines())
         self.assertEqual(manifest(package, "--package"), expected)
-        installed_copyright = package / copyright_path
-        installed_copyright.chmod(0o600)
-        self.assertNotEqual(manifest(package, "--package"), expected)
-        installed_copyright.chmod(0o644)
-        installed_copyright.write_bytes((root / "stage.html").read_bytes())
-        self.assertNotEqual(manifest_result(package, "--package").returncode, 0)
-        installed_copyright.unlink()
-        self.assertNotEqual(manifest_result(package, "--package").returncode, 0)
-        installed_copyright.write_bytes((root / "package.html").read_bytes())
-        installed_copyright.chmod(0o644)
+        for name in toolchain_files:
+            with self.subTest(name=name):
+                self.assertIn(f"f 644 {license_dir / name}", expected.splitlines())
+                installed = package / license_dir / name
+                installed.chmod(0o600)
+                self.assertNotEqual(manifest(package, "--package"), expected)
+                installed.chmod(0o644)
+                installed.write_bytes(reference(stage, name).read_bytes())
+                self.assertNotEqual(manifest_result(package, "--package").returncode, 0)
+                installed.unlink()
+                self.assertNotEqual(manifest_result(package, "--package").returncode, 0)
+                installed.write_bytes(reference(package, name).read_bytes())
+                installed.chmod(0o644)
         config = package / files[3]
         config.chmod(0o600)
         self.assertNotEqual(manifest(package, "--package"), expected)

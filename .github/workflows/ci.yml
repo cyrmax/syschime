@@ -62,8 +62,10 @@ jobs:
             cmp "$file" "$stage/usr/share/licenses/syschime/$file"
           done
           rust_sysroot=$(rustc --print sysroot)
+          rust_docs="$rust_sysroot/share/doc/rust"
           bash tools/release/install-manifest.sh "$stage" \
-            "$rust_sysroot/share/doc/rust/COPYRIGHT-library.html" > "$RUNNER_TEMP/install-manifest.txt"
+            "$rust_docs/COPYRIGHT-library.html" "$rust_docs/licenses/Unicode-3.0.txt" \
+            > "$RUNNER_TEMP/install-manifest.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: install-manifest
         with:

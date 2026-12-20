@@ -97,7 +97,9 @@ build() {
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$srcdir/target"
   # Let makepkg's strip and debug options control the packaged binary.
   export CARGO_PROFILE_RELEASE_STRIP=none
-  cargo build --frozen --release --all-features --target host-tuple
+  local flags=(--frozen --release --all-features --target host-tuple)
+  cargo build "${flags[@]}"
+  RUSTUP_AUTO_INSTALL=0 cargo rustc "${flags[@]}" -- --print sysroot > "$srcdir/rust-sysroot"
 }
 
 check() {
@@ -109,6 +111,12 @@ check() {
 package() {
   _enter_source
   export RUSTUP_TOOLCHAIN=stable
+  local sysroot
+  if ! IFS= read -r sysroot < "$srcdir/rust-sysroot" || [[ -z $sysroot ]]; then
+    printf 'Cannot read the build toolchain sysroot from %s/rust-sysroot.\n' "$srcdir" >&2
+    return 1
+  fi
   make install-files SYSCHIME_BIN="$srcdir/target/$CARCH-unknown-linux-gnu/release/syschime" \
-    PREFIX=/usr DESTDIR="$pkgdir" SYSTEMD_USER_UNIT_DIR=/usr/lib/systemd/user
+    SYSCHIME_RUST_SYSROOT="$sysroot" PREFIX=/usr DESTDIR="$pkgdir" \
+    SYSTEMD_USER_UNIT_DIR=/usr/lib/systemd/user
 }

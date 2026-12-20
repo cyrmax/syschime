@@ -7,7 +7,7 @@ PREFIX ?= /usr
 SYSTEMD_USER_UNIT_DIR ?= /usr/lib/systemd/user
 SYSCHIME_BIN ?= $(CARGO_TARGET_DIR)/release/syschime
 MAKEPKG_FLAGS ?=
-export RUST_STD_NOTICE
+export RUST_STD_NOTICE RUST_UNICODE_NOTICE SYSCHIME_RUST_SYSROOT
 
 .PHONY: build check install install-files arch
 
@@ -20,26 +20,42 @@ check:
 	$(CARGO) test --locked --all-targets --target-dir "$(CARGO_TARGET_DIR)"
 
 install: build
-	$(MAKE) install-files
+	@set -eu; \
+	if ! sysroot=$$(RUSTUP_AUTO_INSTALL=0 $(CARGO) rustc --release --frozen \
+	    --target-dir "$(CARGO_TARGET_DIR)" -- --print sysroot) || [ -z "$$sysroot" ]; then \
+	    printf '%s\n' 'Cannot determine the sysroot of the Rust compiler used by Cargo.' >&2; \
+	    exit 1; \
+	fi; \
+	$(MAKE) install-files SYSCHIME_RUST_SYSROOT="$$sysroot"
 
 install-files:
 	@set -eu; \
-	notice=$${RUST_STD_NOTICE:-}; \
-	if [ -z "$$notice" ]; then \
-	    if ! sysroot=$$(RUSTUP_AUTO_INSTALL=0 "$${RUSTC:-rustc}" --print sysroot) || [ -z "$$sysroot" ]; then \
-	        printf '%s\n' 'Cannot find the Rust sysroot; set RUST_STD_NOTICE to COPYRIGHT-library.html.' >&2; \
+	std=$${RUST_STD_NOTICE:-}; unicode=$${RUST_UNICODE_NOTICE:-}; \
+	sysroot=$${SYSCHIME_RUST_SYSROOT:-}; \
+	if [ -z "$$std" ] || [ -z "$$unicode" ]; then \
+	    case "$$sysroot" in \
+	        /*) ;; \
+	        *) printf '%s\n' 'Set SYSCHIME_RUST_SYSROOT to the compiler sysroot, or set both RUST_STD_NOTICE and RUST_UNICODE_NOTICE.' >&2; exit 1 ;; \
+	    esac; \
+	fi; \
+	if [ -z "$$std" ]; then \
+	    std="$$sysroot/share/doc/rust/COPYRIGHT-library.html"; \
+	    if [ ! -s "$$std" ] && [ "$$sysroot" = /usr ]; then std=/usr/share/licenses/rust/COPYRIGHT-library.html.rustc; fi; \
+	fi; \
+	if [ -z "$$unicode" ]; then \
+	    unicode="$$sysroot/share/doc/rust/licenses/Unicode-3.0.txt"; \
+	    if [ ! -s "$$unicode" ] && [ "$$sysroot" = /usr ]; then unicode=/usr/share/doc/rustc/licenses/Unicode-3.0.txt; fi; \
+	fi; \
+	check_notice() { \
+	    if [ ! -f "$$1" ] || [ ! -r "$$1" ] || [ ! -s "$$1" ]; then \
+	        printf 'Rust license notice missing, unreadable or empty: %s. Set %s to the matching notice.\n' "$$1" "$$2" >&2; \
 	        exit 1; \
 	    fi; \
-	    notice="$$sysroot/share/doc/rust/COPYRIGHT-library.html"; \
-	    if [ ! -s "$$notice" ] && [ "$$sysroot" = /usr ]; then \
-	        notice=/usr/share/licenses/rust/COPYRIGHT-library.html.rustc; \
-	    fi; \
-	fi; \
-	if [ ! -f "$$notice" ] || [ ! -r "$$notice" ] || [ ! -s "$$notice" ]; then \
-	    printf 'Rust standard library notice missing, unreadable or empty: %s. Set RUST_STD_NOTICE to COPYRIGHT-library.html.\n' "$$notice" >&2; \
-	    exit 1; \
-	fi; \
-	install -Dm644 -- "$$notice" "$(DESTDIR)$(PREFIX)/share/licenses/syschime/COPYRIGHT-library.html"
+	}; \
+	check_notice "$$std" RUST_STD_NOTICE; \
+	check_notice "$$unicode" RUST_UNICODE_NOTICE; \
+	install -Dm644 -- "$$std" "$(DESTDIR)$(PREFIX)/share/licenses/syschime/COPYRIGHT-library.html"; \
+	install -Dm644 -- "$$unicode" "$(DESTDIR)$(PREFIX)/share/licenses/syschime/Unicode-3.0.txt"
 	install -Dm755 "$(SYSCHIME_BIN)" "$(DESTDIR)$(PREFIX)/bin/syschime"
 	install -Dm644 README.md "$(DESTDIR)$(PREFIX)/share/doc/syschime/README.md"
 	install -Dm644 config.toml "$(DESTDIR)$(PREFIX)/share/doc/syschime/config.toml"

@@ -148,26 +148,58 @@ mkdir -p -- "$local_checkout/tests"
 reject_build "$local_recipe" "$local_checkout/tests"
 
 project=$(cd -- "$here/../.." && pwd -P)
-notice_rel=usr/share/licenses/syschime/COPYRIGHT-library.html
-notice=$work/sysroot/share/doc/rust/COPYRIGHT-library.html
-mkdir -p -- "${notice%/*}"
-printf 'Compiler bundled notice\n' > "$notice"
-printf '#!/bin/sh\n[ "$RUSTUP_AUTO_INSTALL" = 0 ] || exit 1\nprintf "%%s\\n" "$TEST_RUST_SYSROOT"\n' > "$work/rustc"
-chmod +x -- "$work/rustc"
+licenses=usr/share/licenses/syschime
+sysroot="$work/fixture sysroot"
+std=$sysroot/share/doc/rust/COPYRIGHT-library.html
+unicode=$sysroot/share/doc/rust/licenses/Unicode-3.0.txt
+mkdir -p -- "${unicode%/*}"
+printf 'Compiler bundled notice\n' > "$std"
+printf 'Compiler bundled Unicode notice\n' > "$unicode"
 install_files() {
-  TEST_RUST_SYSROOT=$work/sysroot RUSTC=$work/rustc make -C "$project" install-files \
-    "DESTDIR=$1" SYSCHIME_BIN=/usr/bin/true "RUST_STD_NOTICE=$2"
+  make -C "$project" install-files "DESTDIR=$1" SYSCHIME_BIN=/usr/bin/true \
+    "SYSCHIME_RUST_SYSROOT=$2" "RUST_STD_NOTICE=$3" "RUST_UNICODE_NOTICE=$4"
 }
-install_files "$work/staged" ''
-cmp -- "$notice" "$work/staged/$notice_rel"
-[[ $(stat -c %a -- "$work/staged/$notice_rel") == 644 ]]
-override="$work/override notice.html"
-printf 'Explicit bundled notice\n' > "$override"
-install_files "$work/override-staged" "$override"
-cmp -- "$override" "$work/override-staged/$notice_rel"
-expect_failure install_files "$work/rejected" "$work/missing"
-: > "$notice"
-expect_failure install_files "$work/rejected" ''
+check_notices() {
+  cmp -- "$2" "$1/$licenses/COPYRIGHT-library.html"
+  cmp -- "$3" "$1/$licenses/Unicode-3.0.txt"
+  [[ $(stat -c %a -- "$1/$licenses/COPYRIGHT-library.html" "$1/$licenses/Unicode-3.0.txt") == $'644\n644' ]]
+}
+install_files "$work/staged" "$sysroot" '' ''
+check_notices "$work/staged" "$std" "$unicode"
+std_override="$work/override notice.html"
+unicode_override="$work/override Unicode.txt"
+printf 'Explicit bundled notice\n' > "$std_override"
+printf 'Explicit bundled Unicode notice\n' > "$unicode_override"
+install_files "$work/override-staged" '' "$std_override" "$unicode_override"
+check_notices "$work/override-staged" "$std_override" "$unicode_override"
+expect_failure install_files "$work/rejected" '' "$std_override" ''
+expect_failure install_files "$work/rejected" "$sysroot" '' "$work/missing"
+
+cat > "$work/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case $1 in
+  build)
+    [[ $# == 5 && $2 == --release && $3 == --locked && $4 == --target-dir ]]
+    install -Dm755 /usr/bin/true "$5/release/syschime"
+    ;;
+  rustc)
+    [[ $# == 8 && $2 == --release && $3 == --frozen && $4 == --target-dir ]]
+    [[ -x $5/release/syschime && $6 == -- && $7 == --print && $8 == sysroot ]]
+    [[ $RUSTUP_AUTO_INSTALL == 0 ]]
+    printf '%s\n' "$TEST_RUST_SYSROOT"
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x -- "$work/cargo"
+TEST_RUST_SYSROOT=$sysroot make -C "$project" install "CARGO=$work/cargo" \
+  "CARGO_TARGET_DIR=$work/custom target" "DESTDIR=$work/public-staged" \
+  SYSCHIME_RUST_SYSROOT=/wrong RUST_STD_NOTICE= RUST_UNICODE_NOTICE=
+check_notices "$work/public-staged" "$std" "$unicode"
+
+: > "$unicode"
+expect_failure install_files "$work/rejected" "$sysroot" '' ''
 [[ ! -e $work/rejected ]]
 
 printf 'Packaging checks passed.\n'

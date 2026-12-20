@@ -48,7 +48,7 @@ To install only the binary in `~/.cargo/bin`:
 cargo install --locked --path .
 ```
 
-From a project checkout, run `make install DESTDIR="$PWD/target/stage"` to stage the complete installation without writing to `/usr`. With the default paths, the application files match those in the Arch package. Only pacman tracks them for upgrades and removal. Package flags and debug symbol handling can change the binary. Standard library notices come from the Rust toolchain used for each build. If your distribution stores them elsewhere, set `RUST_STD_NOTICE` to the matching `COPYRIGHT-library.html` file.
+From a project checkout, run `make install DESTDIR="$PWD/target/stage"` to stage the complete installation without writing to `/usr`. With the default paths, the application files match those in the Arch package. Only pacman tracks them for upgrades and removal. Package flags and debug symbol handling can change the binary. Standard library notices come from the Rust toolchain used for each build. If your distribution stores them elsewhere, set `RUST_STD_NOTICE` and `RUST_UNICODE_NOTICE` to the matching `COPYRIGHT-library.html` and `Unicode-3.0.txt` files.
 
 ## Configure and run
 
@@ -129,7 +129,7 @@ Use identifiers, not display text, in scripts. See [CHANGELOG.md](CHANGELOG.md) 
 
 ## Verification
 
-Run `make check` with rustfmt, Clippy and `dbus-daemon` available. Automated tests must not change the host's network, devices or power settings.
+Run `cargo test --locked` with `dbus-daemon` available. From a project checkout, `make check` also checks formatting and runs Clippy. Automated tests must not change the host's network, devices or power settings.
 
 On a real system, start in the foreground with the example hook. Check one source at a time:
 

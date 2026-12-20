@@ -11,6 +11,7 @@ staged_manifest=${3:?expected the staged installation manifest}
 [[ $(uname -m) == x86_64 ]]
 rust_sysroot=$(rustc --print sysroot)
 toolchain_copyright="$rust_sysroot/share/licenses/rust/COPYRIGHT-library.html.rustc"
+toolchain_unicode=/usr/share/doc/rustc/licenses/Unicode-3.0.txt
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -30,7 +31,8 @@ inspect_package() {
   grep -Fx 'arch = x86_64' "$work/pkginfo" >&2
   mkdir "$directory/unpacked"
   bsdtar -xpf "$package" -C "$directory/unpacked"
-  bash tools/release/install-manifest.sh "$directory/unpacked" "$toolchain_copyright" --package > "$work/install-manifest"
+  bash tools/release/install-manifest.sh "$directory/unpacked" \
+    "$toolchain_copyright" "$toolchain_unicode" --package > "$work/install-manifest"
   diff -u "$staged_manifest" "$work/install-manifest" >&2
   printf 'Verified Arch package: %s\n' "$package"
   result=$package
