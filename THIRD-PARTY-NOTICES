@@ -8,7 +8,8 @@ inventory system libraries supplied separately by the operating system.
 
 The dependency entries show the license choice and refer to the texts below.
 Multiple text numbers on one line together reproduce that document or excerpt.
-Regenerate: cargo fetch --locked && python3 tools/check-notices.py
+To regenerate from a project checkout:
+  cargo fetch --locked && python3 tools/check-notices.py
 
 Dependencies
 ------------
@@ -173,16 +174,19 @@ tracing-core 0.1.37: MIT
   src/spin/LICENSE: text 53
 udev 0.9.3: MIT
   LICENSE: text 27, 28
+  README.md (license excerpt): text 54
 uds_windows 1.2.1: MIT
-  LICENSE: text 54, 55
+  LICENSE: text 55, 56
+  THIRDPARTYNOTICES: text 57
 unicode-ident 1.0.27: MIT AND Unicode-3.0
   LICENSE-MIT: text 1
-  LICENSE-UNICODE: text 56
+  LICENSE-UNICODE: text 58
 uuid 1.29.3: MIT
-  LICENSE-MIT: text 57, 1
-  src/builder.rs, src/external/serde_support.rs, src/external/slog_support.rs, src/fmt.rs, src/lib.rs, src/parser.rs (source notice): text 58
+  LICENSE-MIT: text 59, 1
+  src/rng.rs (vendored getrandom notice): text 60
+  src/builder.rs, src/external/serde_support.rs, src/external/slog_support.rs, src/fmt.rs, src/lib.rs, src/parser.rs (source notice): text 61
 wasi 0.11.1+wasi-snapshot-preview1: Apache-2.0 WITH LLVM-exception
-  LICENSE-Apache-2.0_WITH_LLVM-exception: text 59
+  LICENSE-Apache-2.0_WITH_LLVM-exception: text 62
 wasm-bindgen 0.2.130: MIT
   LICENSE-MIT: text 13, 1
 wasm-bindgen-macro 0.2.130: MIT
@@ -192,43 +196,43 @@ wasm-bindgen-macro-support 0.2.130: MIT
 wasm-bindgen-shared 0.2.130: MIT
   LICENSE-MIT: text 13, 1
 windows-link 0.101.0: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows-link 0.2.1: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows-sys 0.48.0: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows-sys 0.61.2: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows-targets 0.48.5: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows_aarch64_gnullvm 0.48.5: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows_aarch64_msvc 0.48.5: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows_i686_gnu 0.48.5: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows_i686_msvc 0.48.5: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows_x86_64_gnu 0.48.5: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows_x86_64_gnullvm 0.48.5: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 windows_x86_64_msvc 0.48.5: MIT
-  license-mit: text 60, 55
+  license-mit: text 63, 56
 winnow 1.0.5: MIT
   LICENSE-MIT: text 28
 zbus 5.19.0: MIT
-  LICENSE: text 61, 1
+  LICENSE: text 64, 1
 zbus_macros 5.19.0: MIT
-  LICENSE: text 61, 1
+  LICENSE: text 64, 1
 zbus_names 4.3.5: MIT
-  LICENSE: text 61, 1
+  LICENSE: text 64, 1
 zcheapstr 1.4.0: MIT
-  LICENSE: text 62, 1
+  LICENSE: text 65, 1
 zvariant 5.15.1: MIT
-  LICENSE: text 61, 1
+  LICENSE: text 64, 1
 zvariant_derive 5.15.1: MIT
-  LICENSE: text 61, 1
+  LICENSE: text 64, 1
 zvariant_utils 4.2.0: MIT
   LICENSE: text 1
 
@@ -826,11 +830,22 @@ SOFTWARE.
 
 Text 54
 
+## License
+Copyright © 2017 Victoria Brekenfeld
+Copyright © 2015 David Cuddeback
+
+Copyright for portions of the project are held by [David Cuddeback, 2015] as part of the project.
+All other copyright for the project are held by [Victoria Brekenfeld, 2017].
+
+Distributed under the [MIT License](LICENSE).
+
+Text 55
+
     MIT License
 
     Copyright (c) Microsoft Corporation. All rights reserved.
 
-Text 55
+Text 56
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal
@@ -850,7 +865,83 @@ Text 55
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-Text 56
+Text 57
+
+Third Party Notices
+
+***
+
+rust
+Copyright 2016 The Rust Project Developers
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+***
+
+mio
+Copyright (c) 2014 Carl Lerche and other MIO contributors
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+***
+
+miow
+Copyright (c) 2014 Alex Crichton
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+Text 58
 
 UNICODE LICENSE V3
 
@@ -892,12 +983,43 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
-Text 57
+Text 59
 
 Copyright (c) 2014 The Rust Project Developers
 Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
 
-Text 58
+Text 60
+
+Vendored from `getrandom`: https://github.com/rust-random/getrandom/blob/ce3b017fdee0233c6ecd61e68b96a84bf6f911bf/src/backends/wasm_js.rs
+
+Copyright (c) 2018-2024 The rust-random Project Developers
+Copyright (c) 2014 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+Text 61
 
 Copyright 2013-2014 The Rust Project Developers.
 Copyright 2018 The Uuid Project Developers.
@@ -910,7 +1032,7 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 option. This file may not be copied, modified, or distributed
 except according to those terms.
 
-Text 59
+Text 62
 
                                  Apache License
                            Version 2.0, January 2004
@@ -1131,16 +1253,16 @@ prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
 
-Text 60
+Text 63
 
     MIT License
 
     Copyright (c) Microsoft Corporation.
 
-Text 61
+Text 64
 
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
-Text 62
+Text 65
 
 Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors

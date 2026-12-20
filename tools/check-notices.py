@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from textwrap import dedent
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +21,7 @@ LLVM = "license-apache-2.0_with_llvm-exception"
 DUAL = {"MIT OR Apache-2.0", "Apache-2.0 OR MIT"}
 TRIPLE = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
 LEGAL_NAME = re.compile(
-    r"(?:licen[cs]es?|notices?|copyrights?|copying|unlicense|authors|patents)"
+    r"(?:licen[cs]es?|notices?|third[-_ ]?party[-_ ]?notices?|copyrights?|copying|unlicense|authors|patents)"
     r"(?:[-_.].*)?", re.IGNORECASE
 )
 COMMON_NOTICE = re.compile(r"(?:NOTICE|COPYRIGHT)(?:\.(?:txt|md))?", re.IGNORECASE)
@@ -40,6 +41,7 @@ EXTRA_FILES = {
     "memchr 2.8.4": {"COPYING"},
     "parking 2.2.1": {"LICENSE-THIRD-PARTY"},
     "tracing-core 0.1.37": {"src/spin/LICENSE"},
+    "uds_windows 1.2.1": {"THIRDPARTYNOTICES"},
 }
 
 
@@ -89,6 +91,35 @@ def locked_packages():
 def require_in(text, marker, package, path):
     if marker not in text:
         raise ReviewRequired(f"{package}: expected {marker!r} in {path}")
+
+
+def reviewed_excerpt(package, files, crate):
+    name = package.split()[0]
+    if name == "udev":
+        path, label = "README.md", "license excerpt"
+        pattern = r"(?ms)^## License\n.*?(?=^#{1,6} |\Z)"
+        markers = ("Copyright © 2017 Victoria Brekenfeld", "Copyright © 2015 David Cuddeback",
+                   "Distributed under the [MIT License](LICENSE).")
+    elif name == "uuid":
+        path, label = "src/rng.rs", "vendored getrandom notice"
+        pattern = r"(?ms)^[ \t]*Vendored from `getrandom`:.*?(?=^[ \t]*\*/[ \t]*$)"
+        markers = ("Copyright (c) 2018-2024 The rust-random Project Developers",
+                   "Copyright (c) 2014 The Rust Project Developers",
+                   "Permission is hereby granted, free of charge,",
+                   "The above copyright notice", 'THE SOFTWARE IS PROVIDED "AS IS"',
+                   "DEALINGS IN THE SOFTWARE.")
+    else:
+        return []
+
+    if path not in files:
+        raise ReviewRequired(f"{package}: missing reviewed {label} in {path}")
+    match = re.search(pattern, read_text(crate / path))
+    if match is None:
+        raise ReviewRequired(f"{package}: could not locate reviewed {label} in {path}")
+    text = normalize(dedent(match[0]))
+    for marker in markers:
+        require_in(text, marker, package, path)
+    return [(f"{path} ({label})", [text])]
 
 
 def license_documents(package, metadata, files, crate):
@@ -164,7 +195,10 @@ def license_documents(package, metadata, files, crate):
         text = read_text(crate / path)
         if path == "LICENSE-UNICODE":
             require_in(text, "UNICODE LICENSE V3", package, path)
+        elif path == "THIRDPARTYNOTICES":
+            require_in(text, "Third Party Notices", package, path)
         documents.append((path, [text]))
+    documents.extend(reviewed_excerpt(package, files, crate))
     return selected, documents
 
 
@@ -212,7 +246,8 @@ def generate():
         "",
         "The dependency entries show the license choice and refer to the texts below.",
         "Multiple text numbers on one line together reproduce that document or excerpt.",
-        "Regenerate: cargo fetch --locked && python3 tools/check-notices.py",
+        "To regenerate from a project checkout:",
+        "  cargo fetch --locked && python3 tools/check-notices.py",
         "",
         "Dependencies",
         "------------",

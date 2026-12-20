@@ -65,6 +65,46 @@ class NoticeTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewRequired, "review additional licensing document"):
             self.documents("MIT")
 
+    def test_retains_udev_readme_attribution(self):
+        attribution = (
+            "## License\nCopyright © 2017 Victoria Brekenfeld\n"
+            "Copyright © 2015 David Cuddeback\n\n"
+            "Distributed under the [MIT License](LICENSE)."
+        )
+        self.write("README.md", f"# udev\n\n{attribution}\n\n## Other\nNot a license notice.\n")
+        _, documents = self.documents("MIT", "udev 0.9.3")
+        self.assertIn(("README.md (license excerpt)", [attribution]), documents)
+        self.write("README.md", attribution.replace("Copyright © 2017 Victoria Brekenfeld\n", ""))
+        with self.assertRaisesRegex(ReviewRequired, "Victoria Brekenfeld.*README.md"):
+            self.documents("MIT", "udev 0.9.3")
+
+    def test_retains_uds_windows_third_party_notices(self):
+        notice = "Third Party Notices\n\n" + MIT_FIXTURE.rstrip()
+        with self.assertRaisesRegex(ReviewRequired, "missing reviewed files: THIRDPARTYNOTICES"):
+            self.documents("MIT", "uds_windows 1.2.1")
+        self.write("THIRDPARTYNOTICES", notice + "\n")
+        _, documents = self.documents("MIT", "uds_windows 1.2.1")
+        self.assertIn(("THIRDPARTYNOTICES", [notice]), documents)
+        with self.assertRaisesRegex(ReviewRequired, "review additional licensing document"):
+            self.documents("MIT", "uds_windows 1.2.2")
+
+    def test_retains_uuid_vendored_getrandom_license(self):
+        notice = (
+            "Vendored from `getrandom`: https://example.invalid/fixture\n\n"
+            "Copyright (c) 2018-2024 The rust-random Project Developers\n"
+            "Copyright (c) 2014 The Rust Project Developers\n\n"
+            + MIT_FIXTURE.split("\n\n", 1)[1]
+            + "DEALINGS IN THE SOFTWARE."
+        )
+        path = "src/rng.rs"
+        indented = "\n".join("        " + line if line else "" for line in notice.split("\n"))
+        self.write(path, f"        /*\n        Other prose.\n\n{indented}\n        */\n")
+        _, documents = self.documents("MIT OR Apache-2.0", "uuid 1.29.3")
+        self.assertIn((f"{path} (vendored getrandom notice)", [notice]), documents)
+        self.write(path, f"/*\n{notice.replace('DEALINGS IN THE SOFTWARE.', '')}\n*/\n")
+        with self.assertRaisesRegex(ReviewRequired, "DEALINGS IN THE SOFTWARE.*src/rng.rs"):
+            self.documents("MIT OR Apache-2.0", "uuid 1.29.3")
+
     def test_rejects_unreviewed_source_spdx(self):
         self.write("src/lib.rs", "// SPDX-License-Identifier: BSD-3-Clause\n")
         with self.assertRaisesRegex(ReviewRequired, "review SPDX license 'BSD-3-Clause'"):
