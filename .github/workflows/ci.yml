@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libudev-dev dbus-daemon
+      - name: Set up stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+          rustup component add --toolchain stable rustfmt clippy
+      - name: Check formatting, lints, and tests
+        run: make check
+      - name: Build release
+        run: make build
+      - name: Verify staged install
+        run: |
+          stage="$RUNNER_TEMP/syschime-install"
+          make install DESTDIR="$stage"
+          test -x "$stage/usr/bin/syschime"
+          cmp README.md "$stage/usr/share/doc/syschime/README.md"
+          cmp config.toml "$stage/usr/share/doc/syschime/config.toml"
+          grep -Fx 'ExecStart="/usr/bin/syschime"' "$stage/usr/lib/systemd/user/syschime.service"
+
+  arch-package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and inspect Arch package
+        run: |
+          docker run --rm --volume "$GITHUB_WORKSPACE:/project:ro" archlinux:base-devel bash -euc '
+            pacman -Syu --needed --noconfirm git rust systemd-libs
+            useradd --create-home builder
+            cp -a /project /home/builder/syschime
+            chown -R builder:builder /home/builder/syschime
+            runuser -u builder -- make -C /home/builder/syschime arch
+            packages=(/home/builder/syschime/target/arch/*/syschime-*.pkg.tar.zst)
+            bsdtar -tf "${packages[0]}"
+          '

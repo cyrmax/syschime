@@ -1,0 +1,13 @@
+[Unit]
+Description=Syschime laptop event notifications
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/syschime
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=graphical-session.target
