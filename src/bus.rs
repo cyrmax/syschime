@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Kirill Belousov
+
 use std::{io::ErrorKind, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};

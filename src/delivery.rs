@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Kirill Belousov
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;

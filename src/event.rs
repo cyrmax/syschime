@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Kirill Belousov
+
 pub type Tx = tokio::sync::mpsc::Sender<Event>;
 
 pub struct Event {

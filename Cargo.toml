@@ -1,7 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Kirill Belousov
+
 [package]
 name = "syschime"
 version = "0.1.0"
 edition = "2024"
+authors = ["Kirill Belousov <cyrmax@internet.ru>"]
+description = "Monitor Linux hardware, network and battery changes and report them through desktop notifications or scripts"
+license = "Apache-2.0"
+repository = "https://github.com/cyrmax/syschime"
+readme = "README.md"
+keywords = ["linux", "hardware", "network", "battery", "notifications"]
+categories = ["command-line-utilities", "hardware-support"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/config.toml",
+    "/packaging/syschime.service",
+    "/LICENSE",
+    "/NOTICE",
+    "/THIRD-PARTY-NOTICES",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/Cargo.toml",
+    "/Cargo.lock",
+]
 
 [lints.rust]
 unsafe_code = "forbid"

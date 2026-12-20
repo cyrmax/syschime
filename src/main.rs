@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Kirill Belousov
+
 mod bluetooth;
 mod bus;
 mod config;
@@ -22,7 +25,8 @@ use tokio::task::LocalSet;
 use crate::config::{Config, Delivery};
 use crate::event::Event;
 
-const HELP: &str = "Observe laptop state changes and send notifications.
+const HELP: &str = "Monitor Linux hardware, network and battery changes and report them
+through desktop notifications or scripts.
 
 Usage: syschime [--config PATH] [--check-config | --test-notification]
 

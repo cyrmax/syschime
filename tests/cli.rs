@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Kirill Belousov
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -28,6 +31,12 @@ fn help_and_version_need_no_config() {
     let help = cli().arg("--help").output().unwrap();
     assert!(help.status.success(), "{}", stderr(&help));
     let help = String::from_utf8(help.stdout).unwrap();
+    let purpose = help.split("\n\n").next().unwrap();
+    assert!(
+        purpose.contains("Linux hardware, network and battery")
+            && purpose.contains("desktop notifications or scripts"),
+        "help should describe the monitored changes and outputs: {purpose}"
+    );
     for flag in [
         "--config",
         "--check-config",

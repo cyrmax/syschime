@@ -1,5 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Kirill Belousov
+
 [Unit]
-Description=Syschime laptop event notifications
+Description=Syschime hardware, network and battery event reporting
 PartOf=graphical-session.target
 
 [Service]
