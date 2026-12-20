@@ -178,6 +178,7 @@ expect_failure install_files "$work/rejected" "$sysroot" '' "$work/missing"
 cat > "$work/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+printf '%s\n' "$1" >> "$TEST_CARGO_LOG"
 case $1 in
   build)
     [[ $# == 5 && $2 == --release && $3 == --locked && $4 == --target-dir ]]
@@ -193,9 +194,17 @@ case $1 in
 esac
 EOF
 chmod +x -- "$work/cargo"
-TEST_RUST_SYSROOT=$sysroot make -C "$project" install "CARGO=$work/cargo" \
-  "CARGO_TARGET_DIR=$work/custom target" "DESTDIR=$work/public-staged" \
-  SYSCHIME_RUST_SYSROOT=/wrong RUST_STD_NOTICE= RUST_UNICODE_NOTICE=
+public_install() {
+  local target=$1 dest=$2
+  shift 2
+  TEST_CARGO_LOG=$work/cargo.log TEST_RUST_SYSROOT=$sysroot make -C "$project" "$@" \
+    install "CARGO=$work/cargo" "CARGO_TARGET_DIR=$target" "DESTDIR=$dest" \
+    SYSCHIME_BIN=/usr/bin/false SYSCHIME_RUST_SYSROOT=/wrong RUST_STD_NOTICE= RUST_UNICODE_NOTICE=
+}
+public_install "$work/dry-target" "$work/dry-stage" -n
+[[ ! -e $work/cargo.log && ! -e $work/dry-target && ! -e $work/dry-stage ]]
+public_install "$work/custom target" "$work/public-staged"
+cmp -- "$work/custom target/release/syschime" "$work/public-staged/usr/bin/syschime"
 check_notices "$work/public-staged" "$std" "$unicode"
 
 : > "$unicode"

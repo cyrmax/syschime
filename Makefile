@@ -7,7 +7,7 @@ PREFIX ?= /usr
 SYSTEMD_USER_UNIT_DIR ?= /usr/lib/systemd/user
 SYSCHIME_BIN ?= $(CARGO_TARGET_DIR)/release/syschime
 MAKEPKG_FLAGS ?=
-export RUST_STD_NOTICE RUST_UNICODE_NOTICE SYSCHIME_RUST_SYSROOT
+export RUST_STD_NOTICE RUST_UNICODE_NOTICE SYSCHIME_RUST_SYSROOT SYSCHIME_BIN
 
 .PHONY: build check install install-files arch
 
@@ -20,18 +20,21 @@ check:
 	$(CARGO) test --locked --all-targets --target-dir "$(CARGO_TARGET_DIR)"
 
 install: build
-	@set -eu; \
-	if ! sysroot=$$(RUSTUP_AUTO_INSTALL=0 $(CARGO) rustc --release --frozen \
-	    --target-dir "$(CARGO_TARGET_DIR)" -- --print sysroot) || [ -z "$$sysroot" ]; then \
-	    printf '%s\n' 'Cannot determine the sysroot of the Rust compiler used by Cargo.' >&2; \
-	    exit 1; \
-	fi; \
-	$(MAKE) install-files SYSCHIME_RUST_SYSROOT="$$sysroot"
 
-install-files:
+install install-files:
 	@set -eu; \
+	if [ "$@" = install ]; then \
+	    binary="$(CARGO_TARGET_DIR)/release/syschime"; \
+	    if ! sysroot=$$(RUSTUP_AUTO_INSTALL=0 $(CARGO) rustc --release --frozen \
+	        --target-dir "$(CARGO_TARGET_DIR)" -- --print sysroot) || [ -z "$$sysroot" ]; then \
+	        printf '%s\n' 'Cannot determine the sysroot of the Rust compiler used by Cargo.' >&2; \
+	        exit 1; \
+	    fi; \
+	else \
+	    binary=$$SYSCHIME_BIN; \
+	    sysroot=$${SYSCHIME_RUST_SYSROOT:-}; \
+	fi; \
 	std=$${RUST_STD_NOTICE:-}; unicode=$${RUST_UNICODE_NOTICE:-}; \
-	sysroot=$${SYSCHIME_RUST_SYSROOT:-}; \
 	if [ -z "$$std" ] || [ -z "$$unicode" ]; then \
 	    case "$$sysroot" in \
 	        /*) ;; \
@@ -55,8 +58,8 @@ install-files:
 	check_notice "$$std" RUST_STD_NOTICE; \
 	check_notice "$$unicode" RUST_UNICODE_NOTICE; \
 	install -Dm644 -- "$$std" "$(DESTDIR)$(PREFIX)/share/licenses/syschime/COPYRIGHT-library.html"; \
-	install -Dm644 -- "$$unicode" "$(DESTDIR)$(PREFIX)/share/licenses/syschime/Unicode-3.0.txt"
-	install -Dm755 "$(SYSCHIME_BIN)" "$(DESTDIR)$(PREFIX)/bin/syschime"
+	install -Dm644 -- "$$unicode" "$(DESTDIR)$(PREFIX)/share/licenses/syschime/Unicode-3.0.txt"; \
+	install -Dm755 -- "$$binary" "$(DESTDIR)$(PREFIX)/bin/syschime"
 	install -Dm644 README.md "$(DESTDIR)$(PREFIX)/share/doc/syschime/README.md"
 	install -Dm644 config.toml "$(DESTDIR)$(PREFIX)/share/doc/syschime/config.toml"
 	install -Dm644 -t "$(DESTDIR)$(PREFIX)/share/licenses/syschime" LICENSE NOTICE THIRD-PARTY-NOTICES
