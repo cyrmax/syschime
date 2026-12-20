@@ -112,12 +112,17 @@ jobs:
             --volume "$RUNNER_TEMP/staged-install/install-manifest.txt:/staged-manifest:ro" \
             --env "BUILD_UID=$(id -u)" --env VERSION \
             archlinux:base-devel bash -euo pipefail -c '
-              pacman -Syu --needed --noconfirm git rust dbus systemd-libs namcap
+              printf "%s\n" "pacman NoExtract rules for documentation:"
+              pacman-conf NoExtract | { grep -F "usr/share/doc" || [[ $? -eq 1 ]]; }
+              cache=$(mktemp -d)
+              chmod 755 "$cache"
+              # Keep the packages from this signed transaction, even if rust was already installed.
+              pacman -Syu --cachedir "$cache" --noconfirm git rust dbus systemd-libs namcap
               useradd --create-home --uid "$BUILD_UID" builder
               cp -a /project /home/builder/syschime
               chown -R builder:builder /home/builder/syschime
               cd /home/builder/syschime
-              runuser -u builder -- bash tools/release/arch.sh /assets "$VERSION" /staged-manifest
+              runuser -u builder -- bash tools/release/arch.sh /assets "$VERSION" /staged-manifest "$cache"
             '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload

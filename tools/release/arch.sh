@@ -7,6 +7,7 @@ set -euo pipefail
 assets=${1:?expected an absolute asset directory}
 version=${2:?expected the release version}
 staged_manifest=${3:?expected the staged installation manifest}
+pacman_cache=${4:?expected the private pacman cache from the package installation}
 (( EUID != 0 ))
 [[ $(uname -m) == x86_64 ]]
 rust_sysroot=$(rustc --print sysroot)
@@ -16,6 +17,33 @@ toolchain_unicode=/usr/share/doc/rustc/licenses/Unicode-3.0.txt
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/local" "$work/stable"
+
+cached_unicode() {
+  local cache=$1 member=$2 installed archive metadata match=
+  installed=$(pacman -Q rust)
+  for archive in "$cache"/rust-*.pkg.tar.zst; do
+    [[ -f $archive && ! -L $archive ]] || continue
+    metadata=$(pacman -Qp -- "$archive")
+    [[ $metadata == "$installed" && $metadata == 'rust '* ]] || continue
+    if [[ -n $match ]]; then
+      printf 'Multiple pacman archives match %s\n' "$installed" >&2
+      return 1
+    fi
+    match=$archive
+  done
+  if [[ -z $match ]]; then
+    printf 'No archive for installed %s in the pacman transaction cache: %s\n' "$installed" "$cache" >&2
+    return 1
+  fi
+  printf 'Installed Unicode license absent; verifying against the pacman archive for %s\n' "$installed" >&2
+  bsdtar -xOf "$match" "$member"
+}
+
+if [[ ! -e $toolchain_unicode && ! -L $toolchain_unicode ]]; then
+  cached_unicode "$pacman_cache" "${toolchain_unicode#/}" > "$work/Unicode-3.0.txt"
+  test -s "$work/Unicode-3.0.txt"
+  toolchain_unicode="$work/Unicode-3.0.txt"
+fi
 
 inspect_package() {
   local directory=$1 package
