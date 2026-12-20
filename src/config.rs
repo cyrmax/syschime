@@ -1,0 +1,228 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use rustix::fs::{Access, AtFlags, CWD, accessat};
+use serde::Deserialize;
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub sources: Sources,
+    pub battery: Battery,
+    pub delivery: Delivery,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sources {
+    pub hardware: bool,
+    pub network: bool,
+    pub bluetooth: bool,
+    pub power: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Battery {
+    pub low: u8,
+    pub critical: u8,
+    pub full: u8,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Delivery {
+    pub desktop: bool,
+    pub script: PathBuf,
+    pub timeout_seconds: u32,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            hardware: true,
+            network: true,
+            bluetooth: true,
+            power: true,
+        }
+    }
+}
+
+impl Default for Battery {
+    fn default() -> Self {
+        Self {
+            low: 15,
+            critical: 5,
+            full: 100,
+        }
+    }
+}
+
+impl Default for Delivery {
+    fn default() -> Self {
+        Self {
+            desktop: true,
+            script: PathBuf::new(),
+            timeout_seconds: 5,
+        }
+    }
+}
+
+impl Delivery {
+    pub fn script(&self) -> Option<&Path> {
+        (!self.script.as_os_str().is_empty()).then_some(self.script.as_path())
+    }
+}
+
+pub fn default_path() -> Result<PathBuf> {
+    if let Some(base) = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(base.join("syschime/config.toml"));
+    }
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .context("no absolute XDG_CONFIG_HOME or HOME; specify --config PATH")?;
+    Ok(home.join(".config/syschime/config.toml"))
+}
+
+pub fn load(path: &Path, explicit: bool) -> Result<Config> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if !explicit && error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read config {}", path.display()));
+        }
+    };
+    parse(&text, |key| {
+        eprintln!(
+            "syschime: warning: {}: missing {key}; using its default",
+            path.display()
+        );
+    })
+    .with_context(|| format!("invalid config {}", path.display()))
+}
+
+fn parse(text: &str, mut warn: impl FnMut(&str)) -> Result<Config> {
+    let table = toml::from_str::<toml::Table>(text)?;
+    warn_missing(&table, &mut warn);
+    let config = toml::from_str::<Config>(text)?;
+    config.validate()?;
+    Ok(config)
+}
+
+fn warn_missing(table: &toml::Table, warn: &mut impl FnMut(&str)) {
+    const SECTIONS: &[(&str, &[&str])] = &[
+        ("sources", &["hardware", "network", "bluetooth", "power"]),
+        ("battery", &["critical", "low", "full"]),
+        ("delivery", &["desktop", "script", "timeout_seconds"]),
+    ];
+    for (name, keys) in SECTIONS {
+        let section = match table.get(*name) {
+            None => None,
+            Some(toml::Value::Table(section)) => Some(section),
+            Some(_) => continue,
+        };
+        for key in *keys {
+            if !section.is_some_and(|section| section.contains_key(*key)) {
+                warn(&format!("{name}.{key}"));
+            }
+        }
+    }
+}
+
+impl Config {
+    fn validate(&self) -> Result<()> {
+        let sources = &self.sources;
+        ensure!(
+            sources.hardware || sources.network || sources.bluetooth || sources.power,
+            "enable at least one source in [sources]"
+        );
+        let Battery {
+            critical,
+            low,
+            full,
+        } = self.battery;
+        ensure!(
+            critical < low && low < full && full <= 100,
+            "[battery] must satisfy 0 <= critical < low < full <= 100"
+        );
+        let delivery = &self.delivery;
+        ensure!(
+            delivery.desktop || delivery.script().is_some(),
+            "enable at least one output in [delivery]: desktop or script"
+        );
+        ensure!(
+            (1..=60).contains(&delivery.timeout_seconds),
+            "delivery.timeout_seconds must be between 1 and 60"
+        );
+        if let Some(script) = delivery.script() {
+            validate_script(script)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_script(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute(),
+        "delivery.script must be an absolute path or empty"
+    );
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("could not access delivery.script {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "delivery.script must be an executable file: {}",
+        path.display()
+    );
+    accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS)
+        .with_context(|| format!("delivery.script is not executable: {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v01_config_preserves_default_semantics() {
+        let defaults = Config {
+            sources: Sources {
+                hardware: true,
+                network: true,
+                bluetooth: true,
+                power: true,
+            },
+            battery: Battery {
+                critical: 5,
+                low: 15,
+                full: 100,
+            },
+            delivery: Delivery {
+                desktop: true,
+                script: PathBuf::new(),
+                timeout_seconds: 5,
+            },
+        };
+        assert_eq!(Config::default(), defaults);
+        let no_warning = |key: &str| panic!("unexpected missing key {key}");
+        assert_eq!(
+            parse(include_str!("../tests/compat/0.1.toml"), no_warning).unwrap(),
+            defaults
+        );
+        assert_eq!(
+            parse(include_str!("../config.toml"), no_warning).unwrap(),
+            defaults
+        );
+        let mut warnings = Vec::new();
+        assert_eq!(
+            parse("", |key| warnings.push(key.to_owned())).unwrap(),
+            defaults
+        );
+        assert_eq!(warnings.len(), 10);
+    }
+}

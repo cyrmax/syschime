@@ -1,0 +1,21 @@
+# Omitted keys warn and use the defaults shown here.
+# Disable an individual source with false.
+[sources]
+hardware = true
+network = true
+bluetooth = true
+power = true
+
+# Percentages: critical < low < full <= 100.
+[battery]
+critical = 5
+low = 15
+full = 100
+
+[delivery]
+desktop = true
+# Empty disables the hook. Otherwise use an absolute path to an executable file.
+# Arguments: kind, title, body, urgency (normal or critical). No stdin or shell.
+script = ''
+# Seconds (1 to 60); bounds each output attempt, not notification lifetime.
+timeout_seconds = 5
