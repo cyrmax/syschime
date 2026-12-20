@@ -156,7 +156,7 @@ mkdir -p -- "${unicode%/*}"
 printf 'Compiler bundled notice\n' > "$std"
 printf 'Compiler bundled Unicode notice\n' > "$unicode"
 install_files() {
-  make -C "$project" install-files "DESTDIR=$1" SYSCHIME_BIN=/usr/bin/true \
+  make -C "$project" -f "${5:-Makefile}" install-files "DESTDIR=$1" SYSCHIME_BIN=/usr/bin/true \
     "SYSCHIME_RUST_SYSROOT=$2" "RUST_STD_NOTICE=$3" "RUST_UNICODE_NOTICE=$4"
 }
 check_notices() {
@@ -174,6 +174,45 @@ install_files "$work/override-staged" '' "$std_override" "$unicode_override"
 check_notices "$work/override-staged" "$std_override" "$unicode_override"
 expect_failure install_files "$work/rejected" '' "$std_override" ''
 expect_failure install_files "$work/rejected" "$sysroot" '' "$work/missing"
+
+# Relocate only the /usr guard in a copy so the test needs no mount privileges.
+sed 's@ = /usr ]@ = "$${TEST_ARCH_SYSROOT}" ]@g' "$project/Makefile" > "$work/arch.mk"
+arch_root=$work/arch-sysroot
+arch_std=$arch_root/share/licenses/rust/COPYRIGHT-library.html.rustc
+arch_unicode=$arch_root/share/doc/rustc/licenses/Unicode-3.0.txt
+mkdir -p -- "${arch_std%/*}" "${arch_unicode%/*}"
+cat > "$work/arch-notice.html" <<'EOF'
+<div style="border:1px solid black; padding: 5px;">
+    <p>
+    <b>File/Directory:</b> <code>library/core/src/unicode</code>
+    </p>
+    <p><b>License:</b> Unicode-3.0</p>
+    <p><b>Copyright:</b> 1991-2024 Unicode, Inc</p>
+</div>
+EOF
+cp -- "$work/arch-notice.html" "$arch_std"
+install_arch_files() {
+  TEST_ARCH_SYSROOT=$arch_root install_files "$1" "$arch_root" "${2:-}" "${3:-}" "$work/arch.mk"
+}
+install_arch_files "$work/arch-fallback"
+check_notices "$work/arch-fallback" "$arch_std" "$project/packaging/Unicode-3.0.txt"
+expect_failure install_files "$work/rejected" "$arch_root" "$arch_std" ''
+expect_failure install_arch_files "$work/rejected" '' "$work/missing"
+install_arch_files "$work/arch-override" '' "$unicode_override"
+check_notices "$work/arch-override" "$arch_std" "$unicode_override"
+: > "$arch_unicode"
+expect_failure install_arch_files "$work/rejected"
+cp -- "$unicode" "$arch_unicode"
+install_arch_files "$work/arch-docs"
+check_notices "$work/arch-docs" "$arch_std" "$arch_unicode"
+rm -- "$arch_unicode"
+sed 's/1991-2024/1991-2025/' "$work/arch-notice.html" > "$arch_std"
+sed 's|library/core/src/unicode|library/unrelated|' "$work/arch-notice.html" >> "$arch_std"
+expect_failure install_arch_files "$work/rejected"
+sed 's/Unicode-3.0/Unicode-DFS-2016/' "$work/arch-notice.html" > "$arch_std"
+expect_failure install_arch_files "$work/rejected"
+: > "$arch_std"
+expect_failure install_arch_files "$work/rejected" "$std_override"
 
 cat > "$work/cargo" <<'EOF'
 #!/usr/bin/env bash

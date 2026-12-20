@@ -41,13 +41,28 @@ install install-files:
 	        *) printf '%s\n' 'Set SYSCHIME_RUST_SYSROOT to the compiler sysroot, or set both RUST_STD_NOTICE and RUST_UNICODE_NOTICE.' >&2; exit 1 ;; \
 	    esac; \
 	fi; \
+	arch_std="$$sysroot/share/licenses/rust/COPYRIGHT-library.html.rustc"; \
 	if [ -z "$$std" ]; then \
 	    std="$$sysroot/share/doc/rust/COPYRIGHT-library.html"; \
-	    if [ ! -s "$$std" ] && [ "$$sysroot" = /usr ]; then std=/usr/share/licenses/rust/COPYRIGHT-library.html.rustc; fi; \
+	    if [ ! -s "$$std" ] && [ "$$sysroot" = /usr ]; then std=$$arch_std; fi; \
 	fi; \
 	if [ -z "$$unicode" ]; then \
 	    unicode="$$sysroot/share/doc/rust/licenses/Unicode-3.0.txt"; \
-	    if [ ! -s "$$unicode" ] && [ "$$sysroot" = /usr ]; then unicode=/usr/share/doc/rustc/licenses/Unicode-3.0.txt; fi; \
+	    if [ "$$sysroot" = /usr ] && [ ! -e "$$unicode" ] && [ ! -L "$$unicode" ]; then \
+	        unicode="$$sysroot/share/doc/rustc/licenses/Unicode-3.0.txt"; \
+	        if [ ! -e "$$unicode" ] && [ ! -L "$$unicode" ] && [ -f "$$arch_std" ] && [ -r "$$arch_std" ] && \
+	            awk ' \
+	                { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$$/, "") } \
+	                /^<\/?div[ >]|^<b>File\/Directory:/ { \
+	                    tables = ($$0 == "<b>File/Directory:</b> <code>library/core/src/unicode</code>"); grant = 0 \
+	                } \
+	                tables && /^<p><b>License:/ { grant = ($$0 == "<p><b>License:</b> Unicode-3.0</p>") } \
+	                tables && grant && $$0 == "<p><b>Copyright:</b> 1991-2024 Unicode, Inc</p>" { matched = 1 } \
+	                END { exit !matched } \
+	            ' "$$arch_std"; then \
+	            unicode=packaging/Unicode-3.0.txt; \
+	        fi; \
+	    fi; \
 	fi; \
 	check_notice() { \
 	    if [ ! -f "$$1" ] || [ ! -r "$$1" ] || [ ! -s "$$1" ]; then \

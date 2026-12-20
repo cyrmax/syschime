@@ -42,6 +42,8 @@ Do not move a public tag or replace released assets. Inspect the failed job and 
 
 Use `packaging/arch/PKGBUILD` for local work. Never run `makepkg -C` from the Rust project root. With a custom `BUILDDIR`, use a dedicated build directory, **not** the parent of your source checkouts. `-C` removes the build's `src/` directory, which can resolve to `$BUILDDIR/syschime/src/`. Only run `makepkg` as an ordinary user.
 
+The official Arch container excludes `/usr/share/doc/*` when installing dependencies. For this case `packaging/Unicode-3.0.txt` is an unmodified copy of the Rust toolchain's Unicode license. Use it only when the installed Rust standard library notice identifies the matching license and copyright. When Rust changes them, review the new notice and update the copy and its checks together. Do not bypass missing license errors.
+
 For AUR publication, start from a clean checkout of the released tag. Download the **uploaded** `syschime-X.Y.Z.tar.gz` from the GitHub Release, not GitHub's automatic source download. The bytes determine the checksum in the stable recipe. Verify the release first. Set `version` as above and run from the project root:
 
 ```sh
