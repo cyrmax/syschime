@@ -1,8 +1,11 @@
+<!-- SPDX-FileCopyrightText: 2026 Kirill Belousov -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # syschime
 
-An event-driven Linux notifier for laptops. Syschime listens to udev and D-Bus, then asks your notification daemon to display a message, runs your script, or does both. It runs as your user. It does not mount drives, control radios, scan Wi-Fi, probe the Internet or draw its own windows.
+Syschime monitors Linux hardware, network and battery changes. It sends events to your existing notification daemon, runs a script, or does both. **It is not a notification server.**
 
-**0.1.0 is ready for laptop testing.** Wayland and X11 use the same session D-Bus API. A full desktop and a system tray are not required. Run one instance per session.
+It runs as your user on desktops and laptops. It listens to udev and D-Bus without polling. It does not mount drives, control radios, scan Wi-Fi or probe the Internet. Wayland and X11 use the same session D-Bus API. A full desktop environment and a system tray are not required. Run one instance per session.
 
 ## Install
 
@@ -13,25 +16,39 @@ cd syschime
 
 ### Arch Linux
 
-Install `base-devel`, `git`, stable Rust with Cargo, and `dbus`. Build as an ordinary user. Only package installation needs elevated privileges.
+Install `base-devel` and `git`. To build, resolve missing dependencies and install from the current checkout, run this as an ordinary user:
+
+```sh
+(cd packaging/arch && makepkg -Csi)
+```
+
+Keep `makepkg` in that directory. **Do not move `PKGBUILD` to the project root:** `-C` removes the build's `src/` directory. Only dependency and package installation need elevated privileges.
+
+To build without installing, have stable Rust with Cargo, `systemd-libs` and `dbus` available, then run:
 
 ```sh
 make arch
 ```
 
-Run `sudo pacman -U /path/to/syschime-0.1.0-1-x86_64.pkg.tar.zst` with the package path from the build. Each build uses a fresh directory under `target/arch/`. The package installs the binary, a systemd user unit and an example at `/usr/share/doc/syschime/config.toml`. It does not enable the unit or change your configuration.
+Both commands use the same local recipe, including uncommitted source changes. The output follows `makepkg.conf` (`packaging/arch/` by default). Run `sudo pacman -U /path/to/syschime-0.1.0-1-x86_64.pkg.tar.zst` with the printed **main** package path. A separate debug package is optional.
+
+If the same version is already built, `makepkg -i` can reuse the old package. To rebuild after local edits, use `make arch MAKEPKG_FLAGS=-f` or `(cd packaging/arch && makepkg -Cfsi)`.
+
+The package installs the binary, a systemd user unit, documentation, license notices and an example at `/usr/share/doc/syschime/config.toml`. It does not enable the unit or change your configuration.
 
 For all sources and desktop delivery, have `networkmanager`, `bluez`, `upower` and a notification server installed. Use the existing services on your system. Do not start a second network manager. Without a given service, its monitor waits for the service to appear. Syschime requests UPower activation once if needed.
 
-### Other Linux systems
+### Build with Cargo on Linux
 
-Install current stable Rust, a C toolchain, pkg-config and libudev development files (`libudev-dev` on Debian). To install only the binary in `~/.cargo/bin`:
+Install current stable Rust, a C toolchain, pkg-config and libudev development files (`libudev-dev` on Debian). For development, run `cargo build`. For an optimized build, run `cargo build --release --locked` and use `target/release/syschime`. Neither command requires Make, Python or a running desktop session.
+
+To install only the binary in `~/.cargo/bin`:
 
 ```sh
 cargo install --locked --path .
 ```
 
-For a local build without installation, use `cargo build --release --locked` and run `target/release/syschime`. To stage the binary, documentation and systemd user unit for packaging, use `make install DESTDIR="$PWD/target/stage"`. Native deb and rpm packages are not provided yet.
+To stage the complete installation without writing to `/usr`, run `make install DESTDIR="$PWD/target/stage"`. With the default paths, the application files match those in the Arch package. Only pacman tracks them for upgrades and removal. Package build flags and debug symbol handling can change the binary.
 
 ## Configure and run
 
@@ -114,9 +131,19 @@ Use identifiers, not display text, in scripts. See [CHANGELOG.md](CHANGELOG.md) 
 
 Run `make check` with rustfmt, Clippy and `dbus-daemon` available. Automated tests must not change the host's network, devices or power settings.
 
-On a laptop, start in the foreground with the example hook. Check one source at a time:
+On a real system, start in the foreground with the example hook. Check one source at a time:
 
 1. Insert and safely remove a USB drive. Expect disk events, not one notification per partition. Try a non-storage USB device and a hardware radio or controller switch.
 2. Compare Ethernet carrier or Wi-Fi association with DHCP, address and connectivity updates. A captive network should not be reported as full Internet access unless NetworkManager reports it that way.
 3. Pair, connect and disconnect a Bluetooth device. Check whether `upower -e` lists its battery. Compare charging transitions with `upower --monitor-detail`. Test low thresholds by adjusting the configuration, not by draining a battery to zero.
 4. Restart syschime and check for duplicate alerts. Disable the hook and repeat `--test-notification` with your notification daemon. Disable overlapping notifications from other applets if needed.
+
+## Development and authorship
+
+Kirill Belousov conceived Syschime and defines its requirements and release decisions. AI coding agents work on architecture, implementation, automated tests, code review and documentation under his direction. Agent reviews and automated checks do not replace testing on physical hardware.
+
+See [RELEASING.md](RELEASING.md) for version tags, release assets and the stable and Git AUR recipes. These tools are not required to build or test the application.
+
+## License
+
+Syschime is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution and [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) for dependency licenses. The Arch packaging recipes and their helper scripts in `packaging/arch/` are separately licensed under [0BSD](packaging/arch/LICENSE). That exception does not change the license of the application they build.

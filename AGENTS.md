@@ -1,6 +1,9 @@
+<!-- SPDX-FileCopyrightText: 2026 Kirill Belousov -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Working on syschime
 
-Syschime observes Linux laptop state in the user session. It reports changes; it does not manage devices, configure the network, mount storage or render notifications. Read `README.md` for the supported environments, public interfaces and manual checks. Keep code, documentation and commit messages in concise English.
+Syschime observes Linux hardware, network and battery state in the user session. It reports changes; it does not manage devices, configure the network, mount storage or render notifications. Read `README.md` for the supported environments, public interfaces and manual checks. Keep code, documentation and commit messages in concise English.
 
 ## Design constraints
 
@@ -16,6 +19,9 @@ Syschime observes Linux laptop state in the user session. It reports changes; it
 - Preserve config paths, keys, types and defaults, CLI flags and exit meanings, event identifiers, hook arguments and urgency values. Text for humans is not a machine interface. New event identifiers are additive. Keep released fixtures in `tests/compat/` immutable. Add a fixture for each new schema and run old fixtures against the current binary.
 - Deprecate before removing. Keep the old spelling or behavior working, warn with the replacement and exact removal release, and document both in `CHANGELOG.md`. Reject conflicting old and new settings. A breaking change needs explicit approval, a major version bump (minor before 1.0), a migration example and an explicit compatibility test for the new boundary. Never silently reinterpret existing input.
 - Use established, maintained dependencies with a test suite. Justify new runtime dependencies, check their enabled features and native requirements, and review `Cargo.lock` changes. Keep the lockfile tracked. Keep package metadata, version, README and changelog consistent.
+- Keep `cargo build` and `cargo test` independent of packaging and release tools. Do not require a Git checkout, network service, Python or a notification server for normal builds. Keep `make check` easy to run locally.
+- Preserve existing attributions. Mark new first-party files with accurate SPDX copyright and license identifiers: Apache-2.0 for the application, 0BSD for Arch recipes and their packaging helpers. Do not edit generated lockfiles, license texts or compatibility fixtures to add headers. Review dependency notices on every lockfile change.
+- Read `RELEASING.md` before changing distribution or release automation. Never put a `PKGBUILD` in the repository root: `makepkg -C` can delete the Rust source directory. Use one recipe source for all Arch variants. Do not hand-edit exported AUR files. Never create or push release tags, publish packages or handle signing keys without the owner's explicit authorization for that operation.
 
 ## Verification and delivery
 
