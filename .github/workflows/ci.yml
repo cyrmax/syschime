@@ -1,19 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Kirill Belousov
+# SPDX-License-Identifier: Apache-2.0
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     branches: [main]
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  check:
+  checks:
+    if: github.event.deleted != true
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      install-manifest-id: ${{ steps.install-manifest.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Linux build and test dependencies
@@ -26,32 +37,177 @@ jobs:
           rustup override set stable
           rustup component add --toolchain stable rustfmt clippy
       - name: Check formatting, lints, and tests
-        run: make check
+        run: |
+          make check
+          python3 -B -m unittest discover -s tools
+          python3 -B -m unittest discover -s tools/release
+      - name: Verify dependency notices
+        run: |
+          cargo fetch --locked
+          python3 tools/check-notices.py --check
+      - name: Verify Cargo package
+        run: cargo package --locked
       - name: Build release
         run: make build
       - name: Verify staged install
         run: |
-          stage="$RUNNER_TEMP/syschime-install"
+          stage=$(mktemp -d)
+          trap 'rm -rf -- "$stage"' EXIT
           make install DESTDIR="$stage"
           test -x "$stage/usr/bin/syschime"
           cmp README.md "$stage/usr/share/doc/syschime/README.md"
           cmp config.toml "$stage/usr/share/doc/syschime/config.toml"
           grep -Fx 'ExecStart="/usr/bin/syschime"' "$stage/usr/lib/systemd/user/syschime.service"
-
-  arch-package:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
+          for file in LICENSE NOTICE THIRD-PARTY-NOTICES; do
+            cmp "$file" "$stage/usr/share/licenses/syschime/$file"
+          done
+          rust_sysroot=$(rustc --print sysroot)
+          bash tools/release/install-manifest.sh "$stage" \
+            "$rust_sysroot/share/doc/rust/COPYRIGHT-library.html" > "$RUNNER_TEMP/install-manifest.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: install-manifest
         with:
+          name: install-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-manifest.txt
+          if-no-files-found: error
+
+  release-assets:
+    if: github.event.deleted != true
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+      commit: ${{ steps.prepare.outputs.commit }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Build and inspect Arch package
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.checks.outputs.install-manifest-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/staged-install
+      - name: Validate checkout and archive release source
+        id: prepare
         run: |
-          docker run --rm --volume "$GITHUB_WORKSPACE:/project:ro" archlinux:base-devel bash -euc '
-            pacman -Syu --needed --noconfirm git rust systemd-libs
-            useradd --create-home builder
-            cp -a /project /home/builder/syschime
-            chown -R builder:builder /home/builder/syschime
-            runuser -u builder -- make -C /home/builder/syschime arch
-            packages=(/home/builder/syschime/target/arch/*/syschime-*.pkg.tar.zst)
-            bsdtar -tf "${packages[0]}"
-          '
+          args=()
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            args=(--tag "$GITHUB_REF_NAME")
+          fi
+          version=$(python3 tools/release/prepare.py "$RUNNER_TEMP/release-assets" "$GITHUB_SHA" "${args[@]}")
+          commit=$(git rev-parse HEAD)
+          printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
+      - name: Build local and stable Arch packages as an ordinary user
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/project:ro" \
+            --volume "$RUNNER_TEMP/release-assets:/assets" \
+            --volume "$RUNNER_TEMP/staged-install/install-manifest.txt:/staged-manifest:ro" \
+            --env "BUILD_UID=$(id -u)" --env VERSION \
+            archlinux:base-devel bash -euo pipefail -c '
+              pacman -Syu --needed --noconfirm git rust dbus systemd-libs namcap
+              useradd --create-home --uid "$BUILD_UID" builder
+              cp -a /project /home/builder/syschime
+              chown -R builder:builder /home/builder/syschime
+              cd /home/builder/syschime
+              runuser -u builder -- bash tools/release/arch.sh /assets "$VERSION" /staged-manifest
+            '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: release-assets-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-assets/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    # A rerun still carries the original actor's privileges.
+    if: >-
+      github.repository == 'cyrmax/syschime' && github.event_name == 'push' &&
+      github.actor == 'cyrmax' && github.triggering_actor == 'cyrmax' &&
+      github.repository_owner_id != '' && github.actor_id == github.repository_owner_id &&
+      toJSON(github.event.deleted) == 'false' && toJSON(github.event.forced) == 'false' &&
+      startsWith(github.ref, 'refs/tags/') &&
+      github.ref_name == needs.release-assets.outputs.version
+    needs: [checks, release-assets]
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-assets.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/publish-assets
+      # Do not check out the repository or execute anything from the artifact.
+      - name: Verify remote tag and publish release
+        working-directory: ${{ runner.temp }}/publish-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          TAG_DELETED: ${{ toJSON(github.event.deleted) }}
+          TAG_FORCED: ${{ toJSON(github.event.forced) }}
+          VERSION: ${{ needs.release-assets.outputs.version }}
+          COMMIT: ${{ needs.release-assets.outputs.commit }}
+        run: |
+          fail() { printf '%s\n' "$*" >&2; exit 1; }
+          [[ $GITHUB_REPOSITORY == cyrmax/syschime && $GITHUB_EVENT_NAME == push &&
+             $GITHUB_ACTOR == cyrmax && $TRIGGERING_ACTOR == cyrmax &&
+             $GITHUB_REPOSITORY_OWNER_ID =~ ^[0-9]+$ && $GITHUB_ACTOR_ID == "$GITHUB_REPOSITORY_OWNER_ID" &&
+             $TAG_DELETED == false && $TAG_FORCED == false &&
+             $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ &&
+             $GITHUB_REF == "refs/tags/$VERSION" && $COMMIT =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid release context'
+
+          shopt -s nullglob
+          source="syschime-$VERSION.tar.gz"
+          packages=(syschime-"$VERSION"-*-x86_64.pkg.tar.zst)
+          [[ ${#packages[@]} == 1 && ${packages[0]} =~ ^syschime-[0-9.]+-[0-9]+(\.[0-9]+)?-x86_64\.pkg\.tar\.zst$ ]] || fail 'Expected one stable Arch package'
+          for file in "$source" "${packages[0]}" SHA256SUMS release-notes.md; do
+            [[ -f $file && ! -L $file && -s $file ]] || fail "Missing or invalid asset: $file"
+          done
+          sha256sum -- "$source" "${packages[0]}" | cmp - SHA256SUMS
+
+          repo="repos/$GITHUB_REPOSITORY"
+          check_remote() {
+            local status object type sha
+            status=$(gh api "$repo/compare/$COMMIT...main?per_page=1" --jq .status)
+            [[ $status == identical || $status == ahead ]] || fail 'Built commit is no longer reachable from main'
+            object=$(gh api "$repo/git/ref/tags/$VERSION" --jq '.object | [.type, .sha] | @tsv')
+            # Annotated or signed tags can themselves point to an annotated tag.
+            for (( depth = 0; depth < 32; depth++ )); do
+              IFS=$'\t' read -r type sha <<< "$object"
+              [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid remote tag object'
+              if [[ $type == commit ]]; then
+                [[ $sha == "$COMMIT" ]] || fail 'Remote tag no longer points to the built commit'
+                return
+              fi
+              [[ $type == tag ]] || fail 'Remote tag must point to a commit'
+              object=$(gh api "$repo/git/tags/$sha" --jq '.object | [.type, .sha] | @tsv')
+            done
+            fail 'Remote tag chain is too deep'
+          }
+
+          releases="$repo/releases"
+          existing=$(gh api --paginate "$releases?per_page=100" --jq ".[] | select(.tag_name == \"$VERSION\") | .id")
+          [[ -z $existing ]] || fail "A release or draft already exists for $VERSION"
+          check_remote
+          # Upload to the ID of this new draft, never to a release looked up by tag.
+          release_id=$(gh api --method POST "$releases" --jq .id \
+            -f tag_name="$VERSION" -f name="syschime $VERSION" -f target_commitish="$COMMIT" \
+            -F draft=true -F 'body=@release-notes.md')
+          [[ $release_id =~ ^[0-9]+$ ]] || fail 'Invalid draft release ID'
+          for file in "$source" "${packages[0]}" SHA256SUMS; do
+            gh api --method POST "https://uploads.github.com/$releases/$release_id/assets?name=$file" \
+              -H 'Content-Type: application/octet-stream' --input "$file" --silent
+          done
+          check_remote
+          gh api --method PATCH "$releases/$release_id" -F draft=false --jq .html_url
