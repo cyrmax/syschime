@@ -13,18 +13,17 @@ use crate::event::{Event, Tx};
 
 const DRAIN_BATCH: usize = 64;
 const RECENT_DEVICES: usize = 512;
+const OTHER_SUBSYSTEMS: [&str; 4] = ["input", "bluetooth", "pci", "rfkill"];
 
 pub async fn run(tx: Tx) -> Result<()> {
-    let socket = udev::MonitorBuilder::new()
+    let mut builder = udev::MonitorBuilder::new()
         .context("creating udev monitor")?
         .match_subsystem_devtype("usb", "usb_device")?
-        .match_subsystem_devtype("block", "disk")?
-        .match_subsystem("input")?
-        .match_subsystem("bluetooth")?
-        .match_subsystem("pci")?
-        .match_subsystem("rfkill")?
-        .listen()
-        .context("listening for udev events")?;
+        .match_subsystem_devtype("block", "disk")?;
+    for subsystem in OTHER_SUBSYSTEMS {
+        builder = builder.match_subsystem(subsystem)?;
+    }
+    let socket = builder.listen().context("listening for udev events")?;
     let fd = socket
         .as_fd()
         .try_clone_to_owned()
@@ -32,7 +31,9 @@ pub async fn run(tx: Tx) -> Result<()> {
     #[allow(deprecated, reason = "OwnedFd guarantees a valid, stable descriptor")]
     let readiness = AsyncFd::with_interest(fd, Interest::READABLE)
         .context("registering udev monitor with Tokio")?;
-    let mut tracker = Tracker::default();
+    // Subscribe first so changes during enumeration are queued by the monitor.
+    let mut tracker = baseline().context("taking initial udev hardware snapshot")?;
+    let mut notices = Vec::with_capacity(DRAIN_BATCH);
 
     loop {
         let mut ready = tokio::select! {
@@ -54,17 +55,108 @@ pub async fn run(tx: Tx) -> Result<()> {
                     break;
                 }
             };
-            if let Some(event) = observe(&device).and_then(|seen| tracker.handle(seen))
-                && tx.send(event).await.is_err()
-            {
-                return Ok(());
+            if let Some(seen) = observe(&device, device.event_type()) {
+                let path = seen.path;
+                let action = seen.action;
+                if let Some(event) = tracker.handle(seen) {
+                    notices.push(Notice::new(event, path, action));
+                }
             }
         }
         drop(ready);
+        coalesce(&mut notices);
+        for notice in notices.drain(..).filter(|notice| !notice.suppress) {
+            if tx.send(notice.event).await.is_err() {
+                return Ok(());
+            }
+        }
         if !drained {
             // Keep the readiness bit while there may still be messages queued.
             tokio::task::yield_now().await;
         }
+    }
+}
+
+fn baseline() -> Result<Tracker> {
+    let mut enumerator = udev::Enumerator::new()?;
+    for subsystem in ["usb", "block"].into_iter().chain(OTHER_SUBSYSTEMS) {
+        enumerator.match_subsystem(subsystem)?;
+    }
+    let mut tracker = Tracker::default();
+    for device in enumerator.scan_devices()? {
+        if let Some(seen) = observe(&device, Add) {
+            tracker.seed(seen);
+        }
+    }
+    Ok(tracker)
+}
+
+struct Notice {
+    event: Event,
+    related_usb: Option<PathBuf>,
+    action: EventType,
+    usb_parent: bool,
+    suppress: bool,
+}
+
+impl Notice {
+    fn new(event: Event, path: &Path, action: EventType) -> Self {
+        let usb_parent = matches!(event.kind, "usb.added" | "usb.removed");
+        let related_usb = if usb_parent {
+            Some(path.to_owned())
+        } else if matches!(
+            event.kind,
+            "hardware.joystick_added" | "hardware.joystick_removed"
+        ) {
+            joystick_usb_parent(path).map(Path::to_owned)
+        } else {
+            None
+        };
+        Self {
+            event,
+            related_usb,
+            action,
+            usb_parent,
+            suppress: false,
+        }
+    }
+}
+
+fn joystick_usb_parent(path: &Path) -> Option<&Path> {
+    path.ancestors().find_map(|interface| {
+        let parent = interface.parent()?;
+        let (port, interface_id) = interface.file_name()?.to_str()?.split_once(':')?;
+        let (configuration, number) = interface_id.split_once('.')?;
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        (digits(configuration)
+            && digits(number)
+            && parent.file_name()?.to_str()? == port
+            && port.contains('-'))
+        .then_some(parent)
+    })
+}
+
+fn coalesce(notices: &mut [Notice]) {
+    // Prefer the joystick edge for a related USB edge seen in this drain batch.
+    // Never suppress the joystick: it may be behind a persistent receiver.
+    for i in 0..notices.len() {
+        let notice = &notices[i];
+        if !notice.usb_parent {
+            continue;
+        }
+        let peers = notices
+            .iter()
+            .enumerate()
+            .filter(|(index, other)| *index != i && other.related_usb == notice.related_usb);
+        // Don't try to pair across multiple USB edges for the same port.
+        let (another_parent, joystick) =
+            peers.fold((false, false), |(another, joystick), (_, other)| {
+                (
+                    another || other.usb_parent,
+                    joystick || (!other.usb_parent && other.action == notice.action),
+                )
+            });
+        notices[i].suppress = joystick && !another_parent;
     }
 }
 
@@ -123,7 +215,11 @@ fn category(
             })
         }
         "block" if devtype == Some("disk") && !virtual_device => Some(Category::Disk),
-        "input" if joystick && numbered(sysname, "event") && !virtual_device && !via_usb() => {
+        "input"
+            if joystick
+                && numbered(sysname, "event")
+                && (!virtual_device || path.starts_with("/sys/devices/virtual/misc/uhid")) =>
+        {
             Some(Category::Joystick)
         }
         "bluetooth" if numbered(sysname, "hci") && !virtual_device && !via_usb() => {
@@ -187,8 +283,7 @@ struct Observation<'a> {
     signal: Signal,
 }
 
-fn observe(device: &udev::Event) -> Option<Observation<'_>> {
-    let action = device.event_type();
+fn observe(device: &udev::Device, action: EventType) -> Option<Observation<'_>> {
     if !matches!(action, Add | Remove | Change) {
         return None;
     }
@@ -207,7 +302,7 @@ fn observe(device: &udev::Event) -> Option<Observation<'_>> {
         devtype,
         sysname,
         path,
-        property("ID_INPUT_JOYSTICK") == Some("1"),
+        subsystem == "input" && property("ID_INPUT_JOYSTICK") == Some("1"),
         usb_storage,
     );
     if category.is_none() && action != Remove {
@@ -298,6 +393,7 @@ struct DeviceState {
     category: Category,
     label: Option<String>,
     last_presence: Option<EventType>,
+    from_snapshot: bool,
     usb: UsbState,
     media_present: Option<bool>,
     last_media_sequence: Option<u64>,
@@ -310,6 +406,7 @@ impl DeviceState {
             category,
             label: None,
             last_presence: None,
+            from_snapshot: false,
             usb: UsbState::default(),
             media_present: None,
             last_media_sequence: None,
@@ -329,6 +426,18 @@ impl DeviceState {
         if self.last_presence == Some(action)
             || (action == Change && self.last_presence == Some(Remove))
         {
+            if action == Add && self.from_snapshot {
+                // This queued add overlapped enumeration. Use its richer metadata,
+                // but don't announce a device already represented by the snapshot.
+                self.from_snapshot = false;
+                if seen.category == Some(Category::UsbStorage) {
+                    self.category = Category::UsbStorage;
+                }
+                if seen.label.is_some() {
+                    self.label = seen.label;
+                }
+                self.seed_signal(seen.signal);
+            }
             return None;
         }
         if action == Add && self.last_presence == Some(Remove) {
@@ -393,7 +502,7 @@ impl DeviceState {
         let (kind, title, detail) = match signal {
             Signal::Usb(usb) => {
                 let mut details = Vec::new();
-                if update_known(&mut self.usb.authorized, usb.authorized) {
+                if transition(&mut self.usb.authorized, usb.authorized) {
                     details.push(if self.usb.authorized == Some(true) {
                         "Authorized".to_owned()
                     } else {
@@ -402,7 +511,7 @@ impl DeviceState {
                 }
                 if let Some(configuration) = usb
                     .configuration
-                    .filter(|value| update_known(&mut self.usb.configuration, Some(*value)))
+                    .filter(|value| transition(&mut self.usb.configuration, Some(*value)))
                 {
                     details.push(match configuration {
                         0 => "Not configured".to_owned(),
@@ -444,7 +553,7 @@ impl DeviceState {
                 )
             }
             Signal::Radio(radio) => {
-                if !update_known(&mut self.radio, Some(radio)) {
+                if !transition(&mut self.radio, Some(radio)) {
                     return None;
                 }
                 let detail = match radio {
@@ -476,7 +585,38 @@ fn update_known<T: Copy + PartialEq>(current: &mut Option<T>, next: Option<T>) -
     true
 }
 
+fn transition<T: Copy + PartialEq>(current: &mut Option<T>, next: Option<T>) -> bool {
+    let known = current.is_some();
+    update_known(current, next) && known
+}
+
 impl Tracker {
+    fn seed(&mut self, seen: Observation<'_>) {
+        let Some(category) = seen.category else {
+            return;
+        };
+        if self.recent.len() == RECENT_DEVICES {
+            // Prioritize entries with state or removal metadata which is often lost.
+            if let Some(index) = self
+                .recent
+                .iter()
+                .position(|(_, state)| state.category == Category::Pci)
+            {
+                self.recent.remove(index);
+            } else if category == Category::Pci {
+                return;
+            } else {
+                self.recent.pop_front();
+            }
+        }
+        let mut state = DeviceState::new(category);
+        state.label = seen.label;
+        state.last_presence = Some(Add);
+        state.from_snapshot = true;
+        state.seed_signal(seen.signal);
+        self.recent.push_back((seen.path.to_owned(), state));
+    }
+
     fn handle(&mut self, seen: Observation<'_>) -> Option<Event> {
         let (path, mut state) = match self.recent.iter().position(|(path, _)| path == seen.path) {
             Some(index) => self
@@ -559,7 +699,6 @@ mod tests {
             Some(Category::Joystick)
         );
         assert_eq!(category("input", None, "event8", local, false, false), None);
-        assert_eq!(category("input", None, "event8", usb, true, false), None);
         assert_eq!(category("input", None, "js0", local, true, false), None);
         assert_eq!(
             category("bluetooth", None, "hci0", local, false, false),
@@ -573,6 +712,199 @@ mod tests {
         assert_eq!(
             category("pci", None, "0000:00:1f.0", local, false, false),
             Some(Category::Pci)
+        );
+    }
+
+    #[test]
+    fn joystick_event_nodes_can_hotplug_behind_existing_transports() {
+        for path in [
+            "/sys/devices/pci0000:00/usb2/2-1/2-1:1.0/0003:046D:C52B.0001/0003:046D:4001.0002/input/input8/event8",
+            "/sys/devices/virtual/misc/uhid/0005:054C:09CC.0001/input/input8/event8",
+        ] {
+            let path = Path::new(path);
+            let joystick = category("input", None, "event8", path, true, false);
+            assert_eq!(joystick, Some(Category::Joystick), "{}", path.display());
+            let mut tracker = Tracker::default();
+            let mut receiver = seen(Add, Some(Category::Usb), Signal::None);
+            receiver.path = Path::new("/sys/devices/pci0000:00/usb2/2-1");
+            tracker.seed(receiver);
+            let mut add = seen(Add, joystick, Signal::None);
+            add.path = path;
+            assert_eq!(tracker.handle(add).unwrap().kind, "hardware.joystick_added");
+            let mut remove = seen(Remove, None, Signal::None);
+            remove.path = path;
+            assert_eq!(
+                tracker.handle(remove).unwrap().kind,
+                "hardware.joystick_removed"
+            );
+        }
+        assert_eq!(
+            category(
+                "input",
+                None,
+                "event8",
+                Path::new("/sys/devices/virtual/input/input8/event8"),
+                true,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn coalescing_picks_joystick_over_only_its_matching_usb_edge() {
+        let parent = Path::new("/sys/devices/pci0000:00/usb2/2-1");
+        let other_parent = Path::new("/sys/devices/pci0000:00/usb2/2-10");
+        let child = Path::new(
+            "/sys/devices/pci0000:00/usb2/2-1/2-1:1.0/0003:054C:09CC.0001/input/input8/event8",
+        );
+        let notice = |kind, path, action| Notice::new(Event::new(kind, "", ""), path, action);
+        let mut adds = [
+            notice("usb.added", parent, Add),
+            notice("usb.added", other_parent, Add),
+            notice("hardware.joystick_added", child, Add),
+        ];
+        coalesce(&mut adds);
+        assert!(adds[0].suppress);
+        assert!(!adds[1].suppress);
+        assert!(!adds[2].suppress);
+
+        let mut removals = [
+            notice("hardware.joystick_removed", child, Remove),
+            notice("usb.removed", parent, Remove),
+        ];
+        coalesce(&mut removals);
+        assert!(!removals[0].suppress);
+        assert!(removals[1].suppress);
+
+        let mut independent = [
+            notice("usb.added", parent, Add),
+            notice("hardware.joystick_removed", child, Remove),
+        ];
+        coalesce(&mut independent);
+        assert!(independent.iter().all(|notice| !notice.suppress));
+
+        let mut rapid_replug = [
+            notice("usb.removed", parent, Remove),
+            notice("hardware.joystick_removed", child, Remove),
+            notice("usb.added", parent, Add),
+        ];
+        coalesce(&mut rapid_replug);
+        assert!(rapid_replug.iter().all(|notice| !notice.suppress));
+    }
+
+    #[test]
+    fn quiet_snapshot_seeds_power_state_and_removal_identity() {
+        let mut tracker = Tracker::default();
+        let usb = |action, authorized| {
+            seen(
+                action,
+                Some(Category::Usb),
+                Signal::Usb(UsbState {
+                    authorized,
+                    configuration: Some(1),
+                }),
+            )
+        };
+        let radio = |action, state| {
+            let mut observed = seen(action, Some(Category::Rfkill), Signal::Radio(state));
+            observed.path = Path::new("/sys/devices/example/rfkill0");
+            observed
+        };
+        let mut storage = seen(Add, Some(Category::UsbStorage), Signal::None);
+        storage.path = Path::new("/sys/devices/usb3/3-1");
+        let mut disk = seen(Add, Some(Category::Disk), Signal::None);
+        disk.path = Path::new("/sys/devices/usb3/3-1/block/sdb");
+        disk.sysname = "sdb";
+        disk.label = Some("Existing drive".to_owned());
+
+        tracker.seed(usb(Add, Some(true)));
+        tracker.seed(radio(Add, RadioState::Unblocked));
+        tracker.seed(storage);
+        tracker.seed(disk);
+
+        assert!(tracker.handle(usb(Change, Some(true))).is_none());
+        assert!(
+            tracker
+                .handle(radio(Change, RadioState::Unblocked))
+                .is_none()
+        );
+        assert_eq!(
+            tracker.handle(usb(Change, Some(false))).unwrap().kind,
+            "usb.changed"
+        );
+        assert_eq!(
+            tracker
+                .handle(radio(Change, RadioState::HardwareBlocked))
+                .unwrap()
+                .kind,
+            "hardware.rfkill_changed"
+        );
+        let mut remove_parent = seen(Remove, Some(Category::Usb), Signal::None);
+        remove_parent.path = Path::new("/sys/devices/usb3/3-1");
+        assert!(tracker.handle(remove_parent).is_none());
+        let mut remove_disk = seen(Remove, Some(Category::Disk), Signal::None);
+        remove_disk.path = Path::new("/sys/devices/usb3/3-1/block/sdb");
+        remove_disk.sysname = "sdb";
+        let removed = tracker.handle(remove_disk).unwrap();
+        assert_eq!(removed.kind, "storage.removed");
+        assert_eq!(removed.body, "Existing drive (sdb)");
+    }
+
+    #[test]
+    fn startup_overlap_is_quiet_without_losing_removal_and_replug() {
+        let mut tracker = Tracker::default();
+        let mut snapshot = seen(Add, Some(Category::Usb), Signal::None);
+        snapshot.label = Some("Snapshot".to_owned());
+        tracker.seed(snapshot);
+        let mut queued_add = seen(Add, Some(Category::Usb), Signal::None);
+        queued_add.label = Some("Initialized".to_owned());
+        assert!(tracker.handle(queued_add).is_none());
+        let removed = tracker
+            .handle(seen(Remove, Some(Category::Usb), Signal::None))
+            .unwrap();
+        assert_eq!(removed.body, "Initialized (example0)");
+        assert_eq!(
+            tracker
+                .handle(seen(Add, Some(Category::Usb), Signal::None))
+                .unwrap()
+                .kind,
+            "usb.added"
+        );
+
+        let mut outside_snapshot = seen(Add, Some(Category::Usb), Signal::None);
+        outside_snapshot.path = Path::new("/sys/devices/usb2/2-1");
+        assert_eq!(tracker.handle(outside_snapshot).unwrap().kind, "usb.added");
+    }
+
+    #[test]
+    fn first_known_usb_or_rfkill_state_without_a_baseline_is_silent() {
+        let mut tracker = Tracker::default();
+        let usb = |authorized| {
+            seen(
+                Change,
+                Some(Category::Usb),
+                Signal::Usb(UsbState {
+                    authorized: Some(authorized),
+                    ..UsbState::default()
+                }),
+            )
+        };
+        assert!(tracker.handle(usb(true)).is_none());
+        assert_eq!(tracker.handle(usb(false)).unwrap().kind, "usb.changed");
+
+        let radio = |state| {
+            let mut observed = seen(Change, Some(Category::Rfkill), Signal::Radio(state));
+            observed.path = Path::new("/sys/devices/example/rfkill0");
+            observed
+        };
+        assert!(tracker.handle(radio(RadioState::Unblocked)).is_none());
+        assert_eq!(
+            tracker
+                .handle(radio(RadioState::HardwareBlocked))
+                .unwrap()
+                .kind,
+            "hardware.rfkill_changed"
         );
     }
 
@@ -806,6 +1138,29 @@ mod tests {
 
     #[test]
     fn state_cache_stays_bounded() {
+        let mut tracker = Tracker::default();
+        let disk_path = Path::new("/sys/devices/usb3/3-1/block/sdb");
+        let mut disk = seen(Add, Some(Category::Disk), Signal::None);
+        disk.path = disk_path;
+        disk.label = Some("Existing drive".to_owned());
+        tracker.seed(disk);
+        for index in 0..RECENT_DEVICES + 5 {
+            let path = PathBuf::from(format!("/sys/devices/{index}"));
+            let mut pci = seen(Add, Some(Category::Pci), Signal::None);
+            pci.path = &path;
+            tracker.seed(pci);
+        }
+        assert_eq!(tracker.recent.len(), RECENT_DEVICES);
+        let mut remove = seen(Remove, Some(Category::Disk), Signal::None);
+        remove.path = disk_path;
+        assert!(
+            tracker
+                .handle(remove)
+                .unwrap()
+                .body
+                .contains("Existing drive")
+        );
+
         let mut tracker = Tracker::default();
         for index in 0..RECENT_DEVICES + 5 {
             let path = PathBuf::from(format!("/sys/devices/{index}"));
