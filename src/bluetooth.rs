@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 use zbus::{
     Message,
     fdo::ManagedObjects,
@@ -9,7 +9,7 @@ use zbus::{
 };
 
 use crate::{
-    bus::{Service, Update},
+    bus::{Service, Update, transient, verify_sender},
     event::{Event, Tx},
 };
 
@@ -59,9 +59,42 @@ fn leaf(path: &str) -> &str {
 struct Monitor {
     adapters: HashMap<OwnedObjectPath, Object>,
     devices: HashMap<OwnedObjectPath, Object>,
+    needs_baseline: bool,
 }
 
 impl Monitor {
+    async fn baseline(&mut self, service: &Service) -> Result<()> {
+        let reply = service
+            .connection()
+            .call_method(
+                Some(service.owner()),
+                "/",
+                Some(MANAGER),
+                "GetManagedObjects",
+                &(),
+            )
+            .await;
+        let objects = match reply {
+            Ok(reply) => {
+                verify_sender(&reply, service.owner())?;
+                reply
+                    .body()
+                    .deserialize::<ManagedObjects>()
+                    .map_err(|_| anyhow!("invalid BlueZ GetManagedObjects reply"))?
+            }
+            Err(error) if transient(&error) => {
+                self.needs_baseline = true;
+                return Ok(());
+            }
+            Err(error) => return Err(rpc_error("taking BlueZ object snapshot", error)),
+        };
+        *self = Self::default();
+        for (path, interfaces) in objects {
+            self.add(path, interfaces, false);
+        }
+        Ok(())
+    }
+
     fn add(&mut self, path: OwnedObjectPath, mut interfaces: Interfaces, live: bool) -> Vec<Event> {
         let mut events = Vec::new();
         if let Some(mut properties) = interfaces.remove(ADAPTER)
@@ -110,11 +143,26 @@ impl Monitor {
             (Some(MANAGER), Some("InterfacesAdded")) if path.as_str() == "/" => {
                 let (path, interfaces): (OwnedObjectPath, Interfaces) =
                     message.body().deserialize()?;
+                if self.needs_baseline {
+                    if interfaces.contains_key(ADAPTER) || interfaces.contains_key(DEVICE) {
+                        self.baseline(service).await?;
+                    }
+                    return Ok(Vec::new());
+                }
                 Ok(self.add(path, interfaces, true))
             }
             (Some(MANAGER), Some("InterfacesRemoved")) if path.as_str() == "/" => {
                 let (path, interfaces): (OwnedObjectPath, Vec<OwnedInterfaceName>) =
                     message.body().deserialize()?;
+                if self.needs_baseline {
+                    if interfaces
+                        .iter()
+                        .any(|name| matches!(name.as_str(), ADAPTER | DEVICE))
+                    {
+                        self.baseline(service).await?;
+                    }
+                    return Ok(Vec::new());
+                }
                 self.remove(service, &path, &interfaces).await
             }
             (Some(PROPERTIES), Some("PropertiesChanged")) => {
@@ -124,6 +172,9 @@ impl Monitor {
                     .await
             }
             (Some(DEVICE), Some("Disconnected")) => {
+                if self.needs_baseline {
+                    self.baseline(service).await?;
+                }
                 let body = message.body();
                 let (reason, detail): (&str, &str) = body.deserialize()?;
                 let label = self
@@ -175,16 +226,16 @@ impl Monitor {
             if paired {
                 // RemoveDevice removes the Device1 object. Do not infer an unpair when
                 // the whole adapter disappeared (the device removal can arrive first).
-                let adapter_exists = match device.adapter(path.as_str()) {
-                    Some(adapter) => get_all(service, adapter, ADAPTER).await?.is_some(),
-                    None => false,
+                let adapter = match device.adapter(path.as_str()) {
+                    Some(adapter) => get_all(service, adapter, ADAPTER).await?,
+                    None => Lookup::Missing,
                 };
-                let (kind, title) = if adapter_exists {
-                    ("bluetooth.unpaired", "Bluetooth pairing removed")
-                } else {
-                    ("bluetooth.device.removed", "Bluetooth device removed")
-                };
-                events.push(device_event(kind, title, &device, path.as_str()));
+                if matches!(adapter, Lookup::Unavailable) {
+                    self.needs_baseline = true;
+                }
+                if let Some(event) = paired_removal(&device, path.as_str(), adapter) {
+                    events.push(event);
+                }
             }
         }
         Ok(events)
@@ -198,9 +249,9 @@ impl Monitor {
         mut changed: Properties,
         invalidated: &[String],
     ) -> Result<Vec<Event>> {
-        let (objects, keys): (_, &[&str]) = match interface {
-            ADAPTER => (&mut self.adapters, ADAPTER_KEYS),
-            DEVICE => (&mut self.devices, DEVICE_KEYS),
+        let keys = match interface {
+            ADAPTER => ADAPTER_KEYS,
+            DEVICE => DEVICE_KEYS,
             _ => return Ok(Vec::new()),
         };
         changed.retain(|key, _| keys.contains(&key.as_str()));
@@ -208,9 +259,24 @@ impl Monitor {
         if changed.is_empty() && !invalidated {
             return Ok(Vec::new());
         }
+        if self.needs_baseline {
+            // The snapshot includes the triggering change; don't replay the delta on it.
+            self.baseline(service).await?;
+            return Ok(Vec::new());
+        }
+        let objects = if interface == ADAPTER {
+            &mut self.adapters
+        } else {
+            &mut self.devices
+        };
         let snapshot = if invalidated || !objects.contains_key(path) {
-            let Some(mut snapshot) = get_all(service, path.as_str(), interface).await? else {
-                return Ok(Vec::new());
+            let mut snapshot = match get_all(service, path.as_str(), interface).await? {
+                Lookup::Found(properties) => properties,
+                Lookup::Missing => return Ok(Vec::new()),
+                Lookup::Unavailable => {
+                    self.needs_baseline = true;
+                    return Ok(Vec::new());
+                }
             };
             snapshot.retain(|key, _| keys.contains(&key.as_str()));
             Some(snapshot)
@@ -318,7 +384,22 @@ fn disconnect_error(label: &str, reason: &str, detail: &str) -> Option<Event> {
     ))
 }
 
-async fn get_all(service: &Service, path: &str, interface: &str) -> Result<Option<Properties>> {
+enum Lookup {
+    Found(Properties),
+    Missing,
+    Unavailable,
+}
+
+fn paired_removal(device: &Object, path: &str, adapter: Lookup) -> Option<Event> {
+    let (kind, title) = match adapter {
+        Lookup::Found(_) => ("bluetooth.unpaired", "Bluetooth pairing removed"),
+        Lookup::Missing => ("bluetooth.device.removed", "Bluetooth device removed"),
+        Lookup::Unavailable => return None,
+    };
+    Some(device_event(kind, title, device, path))
+}
+
+async fn get_all(service: &Service, path: &str, interface: &str) -> Result<Lookup> {
     match service
         .connection()
         .call_method(
@@ -331,19 +412,35 @@ async fn get_all(service: &Service, path: &str, interface: &str) -> Result<Optio
         .await
     {
         Ok(reply) => {
-            let properties: Properties = reply.body().deserialize()?;
-            Ok((!properties.is_empty()).then_some(properties))
+            verify_sender(&reply, service.owner())?;
+            let properties: Properties = reply
+                .body()
+                .deserialize()
+                .map_err(|_| anyhow!("invalid BlueZ GetAll reply"))?;
+            Ok(if properties.is_empty() {
+                Lookup::Missing
+            } else {
+                Lookup::Found(properties)
+            })
         }
-        Err(error) if missing(&error) => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("reading BlueZ properties for {path}")),
+        Err(error) if confirmed_missing(&error, service.owner()) => Ok(Lookup::Missing),
+        Err(error) if transient(&error) => Ok(Lookup::Unavailable),
+        Err(error) => Err(rpc_error("reading BlueZ properties", error)),
     }
 }
 
-fn missing(error: &zbus::Error) -> bool {
-    matches!(error, zbus::Error::MethodError(name, ..) if matches!(name.as_str(),
-        "org.freedesktop.DBus.Error.NameHasNoOwner" | "org.freedesktop.DBus.Error.ServiceUnknown" |
+fn confirmed_missing(error: &zbus::Error, owner: &str) -> bool {
+    matches!(error, zbus::Error::MethodError(name, _, reply) if matches!(name.as_str(),
         "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.DBus.Error.UnknownInterface" |
-        "org.freedesktop.DBus.Error.UnknownMethod" | "org.bluez.Error.DoesNotExist"))
+        "org.bluez.Error.DoesNotExist") && verify_sender(reply, owner).is_ok())
+}
+
+fn rpc_error(operation: &str, error: zbus::Error) -> anyhow::Error {
+    // Error descriptions from a service can contain raw object identifiers.
+    match error {
+        zbus::Error::MethodError(name, ..) => anyhow!("{operation} ({name})"),
+        _ => anyhow!("{operation} failed"),
+    }
 }
 
 pub async fn run(tx: Tx) -> Result<()> {
@@ -363,26 +460,7 @@ pub async fn run(tx: Tx) -> Result<()> {
             }
             Update::Online => {
                 monitor = Monitor::default();
-                match service
-                    .connection()
-                    .call_method(
-                        Some(service.owner()),
-                        "/",
-                        Some(MANAGER),
-                        "GetManagedObjects",
-                        &(),
-                    )
-                    .await
-                {
-                    Ok(reply) => {
-                        let objects: ManagedObjects = reply.body().deserialize()?;
-                        for (path, interfaces) in objects {
-                            monitor.add(path, interfaces, false);
-                        }
-                    }
-                    Err(error) if missing(&error) => {}
-                    Err(error) => return Err(error).context("taking BlueZ object snapshot"),
-                }
+                monitor.baseline(&service).await?;
             }
             Update::Signal(message) => {
                 for event in monitor.signal(&service, message).await? {
@@ -516,5 +594,23 @@ mod tests {
             let events = transitions(ADAPTER, path, (old, None, None), &object);
             assert_eq!(kinds(&events), expected.into_iter().collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn unanswered_adapter_lookup_does_not_classify_paired_device_removal() {
+        let object = Object {
+            properties: device(false, true),
+        };
+        assert!(paired_removal(&object, PATH, Lookup::Unavailable).is_none());
+        assert_eq!(
+            paired_removal(&object, PATH, Lookup::Missing).unwrap().kind,
+            "bluetooth.device.removed"
+        );
+        assert_eq!(
+            paired_removal(&object, PATH, Lookup::Found(Properties::new()))
+                .unwrap()
+                .kind,
+            "bluetooth.unpaired"
+        );
     }
 }

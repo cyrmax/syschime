@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 use zbus::{
     Message,
-    zvariant::{OwnedObjectPath, OwnedValue},
+    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue},
 };
 
 use crate::{
-    bus::{Service, Update},
+    bus::{Service, Update, transient, verify_sender},
     config::Battery,
     event::{Event, Tx},
 };
@@ -228,10 +228,11 @@ fn text<'a>(properties: &'a Properties, key: &str) -> Option<&'a str> {
 #[derive(Default)]
 struct Monitor {
     devices: HashMap<OwnedObjectPath, Entry>,
+    needs_baseline: bool,
 }
 
 impl Monitor {
-    async fn baseline(&mut self, service: &Service, settings: Battery, tx: &Tx) -> Result<bool> {
+    async fn baseline(&mut self, service: &Service, settings: Battery) -> Result<Vec<Event>> {
         let reply = match service
             .connection()
             .call_method(
@@ -243,58 +244,76 @@ impl Monitor {
             )
             .await
         {
-            Ok(reply) => reply,
-            Err(error) if missing(&error) => return Ok(true),
-            Err(error) => return Err(error).context("enumerating UPower devices"),
+            Ok(reply) => {
+                verify_sender(&reply, service.owner())?;
+                reply
+            }
+            Err(error) if transient(&error) => {
+                self.needs_baseline = true;
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(rpc_error("enumerating UPower devices", error)),
         };
-        let mut paths: Vec<OwnedObjectPath> = reply.body().deserialize()?;
-        paths.retain(|path| path.as_str() != DISPLAY_DEVICE);
-        self.devices.retain(|path, _| paths.contains(path));
-        for path in paths {
-            if let Some(event) = self.refresh(service, path.as_str(), settings, true).await?
-                && tx.send(event).await.is_err()
-            {
-                return Ok(false);
+        let paths: Vec<OwnedObjectPath> = reply
+            .body()
+            .deserialize()
+            .map_err(|_| anyhow!("invalid UPower EnumerateDevices reply"))?;
+        // A failed read partway through enumeration must not commit a partial baseline.
+        let mut snapshot = Vec::new();
+        for path in paths
+            .into_iter()
+            .filter(|path| path.as_str() != DISPLAY_DEVICE)
+        {
+            match get_all(service, path.as_str()).await? {
+                Lookup::Found(properties) => snapshot.push((path, properties)),
+                Lookup::Missing => {}
+                Lookup::Unavailable => {
+                    self.needs_baseline = true;
+                    return Ok(Vec::new());
+                }
             }
         }
-        Ok(true)
+        Ok(self.install_baseline(snapshot, settings))
+    }
+
+    fn install_baseline(
+        &mut self,
+        snapshot: Vec<(OwnedObjectPath, Properties)>,
+        settings: Battery,
+    ) -> Vec<Event> {
+        let mut previous = std::mem::take(&mut self.devices);
+        let mut events = Vec::new();
+        for (path, properties) in snapshot {
+            let mut entry = previous.remove(&path).unwrap_or_default();
+            entry.replace(properties);
+            events.extend(entry.evaluate(path.as_str(), settings, true));
+            self.devices.insert(path, entry);
+        }
+        self.needs_baseline = false;
+        events
     }
 
     async fn refresh(
         &mut self,
         service: &Service,
-        path: &str,
+        path: &ObjectPath<'_>,
         settings: Battery,
-        baseline: bool,
-    ) -> Result<Option<Event>> {
-        let reply = match service
-            .connection()
-            .call_method(
-                Some(service.owner()),
-                path,
-                Some(PROPERTIES),
-                "GetAll",
-                &(DEVICE,),
-            )
-            .await
-        {
-            Ok(reply) => reply,
-            Err(error) if missing(&error) => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading UPower properties for {path}"));
+    ) -> Result<Vec<Event>> {
+        match get_all(service, path.as_str()).await? {
+            Lookup::Found(properties) => {
+                let entry = self.devices.entry(path.to_owned().into()).or_default();
+                entry.replace(properties);
+                Ok(entry
+                    .evaluate(path.as_str(), settings, false)
+                    .into_iter()
+                    .collect())
             }
-        };
-        let mut properties: Properties = reply.body().deserialize()?;
-        properties.retain(|key, _| KEYS.contains(&key.as_str()));
-        if properties.is_empty() {
-            return Ok(None);
+            Lookup::Missing => Ok(Vec::new()),
+            Lookup::Unavailable => {
+                self.needs_baseline = true;
+                Ok(Vec::new())
+            }
         }
-        let entry = self
-            .devices
-            .entry(OwnedObjectPath::try_from(path)?)
-            .or_default();
-        entry.replace(properties);
-        Ok(entry.evaluate(path, settings, baseline))
     }
 
     async fn signal(
@@ -302,43 +321,48 @@ impl Monitor {
         service: &Service,
         message: Message,
         settings: Battery,
-    ) -> Result<Option<Event>> {
+    ) -> Result<Vec<Event>> {
         let header = message.header();
         let interface = header.interface().map(|name| name.as_str());
         let member = header.member().map(|name| name.as_str());
         let Some(path) = header.path() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         match (interface, member) {
             (Some(UPOWER), Some("DeviceAdded" | "DeviceRemoved")) if path.as_str() == ROOT => {
                 let device: OwnedObjectPath = message.body().deserialize()?;
                 if device.as_str() == DISPLAY_DEVICE {
-                    return Ok(None);
+                    return Ok(Vec::new());
+                }
+                if self.needs_baseline {
+                    return self.baseline(service, settings).await;
                 }
                 if member == Some("DeviceRemoved") {
                     self.devices.remove(&device);
-                    Ok(None)
+                    Ok(Vec::new())
                 } else {
-                    self.refresh(service, device.as_str(), settings, false)
-                        .await
+                    self.refresh(service, &device, settings).await
                 }
             }
             (Some(PROPERTIES), Some("PropertiesChanged")) if path.as_str() != DISPLAY_DEVICE => {
                 let (interface, mut changed, invalidated): (String, Properties, Vec<String>) =
                     message.body().deserialize()?;
                 if interface != DEVICE {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 changed.retain(|key, _| KEYS.contains(&key.as_str()));
                 let invalidated = invalidated.iter().any(|key| KEYS.contains(&key.as_str()));
                 if changed.is_empty() && !invalidated {
-                    return Ok(None);
+                    return Ok(Vec::new());
+                }
+                if self.needs_baseline {
+                    return self.baseline(service, settings).await;
                 }
                 if invalidated {
-                    return self.refresh(service, path.as_str(), settings, false).await;
+                    return self.refresh(service, path, settings).await;
                 }
                 let Some(entry) = self.devices.get_mut(path) else {
-                    return self.refresh(service, path.as_str(), settings, false).await;
+                    return self.refresh(service, path, settings).await;
                 };
                 if let (Some(before), Some(after)) =
                     (text(&entry.properties, "Serial"), text(&changed, "Serial"))
@@ -347,18 +371,65 @@ impl Monitor {
                     entry.latch = Latch::default();
                 }
                 entry.properties.extend(changed);
-                Ok(entry.evaluate(path.as_str(), settings, false))
+                Ok(entry
+                    .evaluate(path.as_str(), settings, false)
+                    .into_iter()
+                    .collect())
             }
-            _ => Ok(None),
+            _ => Ok(Vec::new()),
         }
     }
 }
 
-fn missing(error: &zbus::Error) -> bool {
-    matches!(error, zbus::Error::MethodError(name, ..) if matches!(name.as_str(),
-        "org.freedesktop.DBus.Error.NameHasNoOwner" | "org.freedesktop.DBus.Error.ServiceUnknown" |
-        "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.DBus.Error.UnknownInterface" |
-        "org.freedesktop.DBus.Error.UnknownMethod"))
+enum Lookup {
+    Found(Properties),
+    Missing,
+    Unavailable,
+}
+
+async fn get_all(service: &Service, path: &str) -> Result<Lookup> {
+    match service
+        .connection()
+        .call_method(
+            Some(service.owner()),
+            path,
+            Some(PROPERTIES),
+            "GetAll",
+            &(DEVICE,),
+        )
+        .await
+    {
+        Ok(reply) => {
+            verify_sender(&reply, service.owner())?;
+            let mut properties: Properties = reply
+                .body()
+                .deserialize()
+                .map_err(|_| anyhow!("invalid UPower GetAll reply"))?;
+            properties.retain(|key, _| KEYS.contains(&key.as_str()));
+            Ok(if properties.is_empty() {
+                Lookup::Missing
+            } else {
+                Lookup::Found(properties)
+            })
+        }
+        Err(error) if confirmed_missing(&error, service.owner()) => Ok(Lookup::Missing),
+        Err(error) if transient(&error) => Ok(Lookup::Unavailable),
+        Err(error) => Err(rpc_error("reading UPower battery properties", error)),
+    }
+}
+
+fn confirmed_missing(error: &zbus::Error, owner: &str) -> bool {
+    matches!(error, zbus::Error::MethodError(name, _, reply) if matches!(name.as_str(),
+        "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.DBus.Error.UnknownInterface")
+        && verify_sender(reply, owner).is_ok())
+}
+
+fn rpc_error(operation: &str, error: zbus::Error) -> anyhow::Error {
+    // Error descriptions from a service can contain raw object identifiers.
+    match error {
+        zbus::Error::MethodError(name, ..) => anyhow!("{operation} ({name})"),
+        _ => anyhow!("{operation} failed"),
+    }
 }
 
 pub async fn run(tx: Tx, settings: Battery) -> Result<()> {
@@ -366,7 +437,7 @@ pub async fn run(tx: Tx, settings: Battery) -> Result<()> {
     let mut monitor = Monitor::default();
     let mut initial = true;
     loop {
-        match service.next().await? {
+        let events = match service.next().await? {
             // Preserve latches across an owner restart; the new enumeration removes absent paths.
             Update::Offline if initial => {
                 // UPower may be installed but idle until a client requests it. The owner
@@ -382,23 +453,20 @@ pub async fn run(tx: Tx, settings: Battery) -> Result<()> {
                     )
                     .await
                 {
+                    let error = rpc_error("starting UPower", error);
                     eprintln!(
                         "syschime: UPower is unavailable; check that upower.service is installed and can start: {error}"
                     );
                 }
+                Vec::new()
             }
-            Update::Offline => {}
-            Update::Online => {
-                if !monitor.baseline(&service, settings, &tx).await? {
-                    return Ok(());
-                }
-            }
-            Update::Signal(message) => {
-                if let Some(event) = monitor.signal(&service, message, settings).await?
-                    && tx.send(event).await.is_err()
-                {
-                    return Ok(());
-                }
+            Update::Offline => Vec::new(),
+            Update::Online => monitor.baseline(&service, settings).await?,
+            Update::Signal(message) => monitor.signal(&service, message, settings).await?,
+        };
+        for event in events {
+            if tx.send(event).await.is_err() {
+                return Ok(());
             }
         }
         initial = false;
@@ -558,5 +626,41 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn recovered_baseline_preserves_warning_latches_and_prunes_absent_devices() {
+        let mut monitor = Monitor::default();
+        let original = OwnedObjectPath::try_from("/devices/BAT0").unwrap();
+        let removed = OwnedObjectPath::try_from("/devices/BAT1").unwrap();
+        let added = OwnedObjectPath::try_from("/devices/BAT2").unwrap();
+        let initial = monitor.install_baseline(
+            vec![
+                (original.clone(), properties(2, 2, 4.0)),
+                (removed.clone(), properties(2, 2, 50.0)),
+            ],
+            SETTINGS,
+        );
+        assert_eq!(
+            initial.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            ["battery.critical"]
+        );
+
+        monitor.needs_baseline = true;
+        let recovered = monitor.install_baseline(
+            vec![
+                (original.clone(), properties(2, 2, 4.0)),
+                (added.clone(), properties(2, 3, 0.0)),
+            ],
+            SETTINGS,
+        );
+        assert_eq!(
+            recovered.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            ["battery.empty"]
+        );
+        assert!(monitor.devices.contains_key(&original));
+        assert!(monitor.devices.contains_key(&added));
+        assert!(!monitor.devices.contains_key(&removed));
+        assert!(!monitor.needs_baseline);
     }
 }
