@@ -1,0 +1,85 @@
+# Maintainer: Kirill Belousov <cyrmax at internet dot ru>
+# SPDX-License-Identifier: 0BSD
+# SPDX-FileCopyrightText: 2026 Kirill Belousov
+
+url='https://github.com/cyrmax/syschime'
+makedepends=('cargo' 'pkgconf')
+
+# BEGIN LOCAL
+pkgname=syschime
+# Keep an external BUILDDIR separate from both the checkout and the AUR recipe.
+pkgbase=syschime-local
+_source_dir=$(realpath -e -- "$startdir/../..") || exit 1
+pkgver=$(awk '
+  /^\[package\]$/ { in_package = 1; next }
+  /^\[/ { in_package = 0 }
+  in_package && /^version[ \t]*=/ { split($0, parts, "\""); print parts[2]; exit }
+' "$_source_dir/Cargo.toml") || exit 1
+if [[ ! $pkgver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  printf 'Cannot read the package version from %s/Cargo.toml\n' "$_source_dir" >&2
+  exit 1
+fi
+
+# Check the paths before makepkg can clean anything, including via symlinks.
+_local_build_root=$BUILDDIR
+if [[ ! $BUILDDIR -ef $startdir ]]; then
+  _local_build_root+=/$pkgbase
+fi
+for _local_dir in src pkg; do
+  _local_path=$(realpath -m -- "$_local_build_root/$_local_dir") || exit 1
+  case "$_local_path/" in
+    "$startdir/$_local_dir/"|"$_source_dir/target/"*) ;;
+    "$_source_dir/"*)
+      printf 'makepkg build directory overlaps the syschime checkout: %s\n' "$_local_path" >&2
+      exit 1 ;;
+  esac
+  if [[ $_source_dir/ == "$_local_path/"* ]]; then
+    printf 'makepkg build directory contains the syschime checkout: %s\n' "$_local_path" >&2
+    exit 1
+  fi
+done
+# END LOCAL
+
+pkgrel=1
+pkgdesc='Monitor Linux hardware, network and battery changes and report them through desktop notifications or scripts'
+arch=('x86_64')
+license=('Apache-2.0')
+depends=('glibc' 'libgcc' 'systemd-libs')
+checkdepends=('dbus')
+optdepends=(
+  'networkmanager: network state monitoring'
+  'bluez: Bluetooth state monitoring'
+  'upower: battery state monitoring'
+  'notification-daemon: desktop notifications (any compatible D-Bus service works)'
+  'systemd: launching syschime as a user service'
+)
+
+_enter_source() {
+  cd -- "${_source_dir:-$srcdir/$_source_subdir}"
+}
+
+prepare() {
+  _enter_source
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target host-tuple
+}
+
+build() {
+  _enter_source
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$srcdir/target"
+  # Let makepkg's strip and debug options control the packaged binary.
+  export CARGO_PROFILE_RELEASE_STRIP=none
+  cargo build --frozen --release --all-features --target host-tuple
+}
+
+check() {
+  _enter_source
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --frozen --all-features --target host-tuple
+}
+
+package() {
+  _enter_source
+  make install-files SYSCHIME_BIN="$srcdir/target/$CARCH-unknown-linux-gnu/release/syschime" \
+    PREFIX=/usr DESTDIR="$pkgdir" SYSTEMD_USER_UNIT_DIR=/usr/lib/systemd/user
+}
