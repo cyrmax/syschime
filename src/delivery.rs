@@ -187,12 +187,14 @@ mod tests {
 
     #[tokio::test]
     async fn critical_hook_receives_sanitized_text_as_separate_arguments() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::{fs, os::unix::fs::symlink};
 
         let dir = tempfile::tempdir().unwrap();
         let hook = dir.path().join("critical hook");
-        fs::write(&hook, "#!/bin/sh\nprintf '%s\\000' \"$@\" > \"$0.out\"\n").unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        // Avoid ETXTBSY if a parallel fork inherits a writable hook descriptor.
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/capture-hook-arguments.sh");
+        symlink(fixture, &hook).unwrap();
         let event = Event::new(
             "test.critical",
             "title with spaces\0",
