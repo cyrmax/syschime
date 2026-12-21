@@ -3,29 +3,107 @@
 
 # Working on syschime
 
-Syschime observes Linux hardware, network and battery state in the user session. It reports changes; it does not manage devices, configure the network, mount storage or render notifications. Read `README.md` for the supported environments, public interfaces and manual checks. Keep code, documentation and commit messages in concise English.
+Syschime runs in a Linux user session and reports changes to hardware, networks and batteries.
+It leaves device management, network configuration and mounting to other programs, and displays messages through the user's notification daemon.
+Read `README.md` for supported environments, public interfaces and manual checks.
 
-## Design constraints
+## Observing the system
 
-- Use stable Rust. Keep `unsafe_code = "forbid"` in force for all targets. Do not introduce FFI or bypass the lint. If safe APIs cannot meet a requirement, stop for a design decision with evidence and measured costs.
-- Stay unprivileged. Do not add root helpers, capabilities, input-event readers, D-Bus eavesdropping or new system policy. Treat device names, network data and bus messages as untrusted. Never build shell commands from them. Keep identifiers and network details out of routine logs.
-- Subscribe before taking a baseline. Observe changes, not periodic snapshots. Do not add polling, recurring wakeups, active connectivity probes or background scans. Filter irrelevant events early. Bound queues, timeouts and retained state. For a hot-path change, compare idle wakeups and work per event before and after.
-- Keep one authority for each fact. A new source owns its subscriptions, state and transition tests. It sends `Event` values through `Tx`; register it in `src/main.rs` and `src/config.rs`. Reuse `src/bus.rs` for system services. Keep formatting for external protocols and process management in `src/delivery.rs`.
-- Distinguish unknown, unavailable and disconnected. Do not invent a transition from a failed read. Suppress duplicate reports, discard removed objects and rebuild state on service replacement. Missing optional services must not silence unrelated sources. Surface failures with actionable context, not a stream of repeated warnings.
+Use stable Rust and keep `unsafe_code = "forbid"` in force for every target.
+Do not introduce FFI or bypass the lint.
+If safe APIs cannot meet a requirement, stop for a design decision and bring evidence, including measured costs.
 
-## Contracts and releases
+Stay unprivileged: no root helpers, capabilities, input-event readers, D-Bus eavesdropping or new system policy.
+Treat device names, network data and bus messages as untrusted.
+Never build shell commands from them or put identifiers and network details in routine logs.
 
-- Validate the entire TOML file before starting any source or output. Reject unknown keys at every depth, wrong types, invalid ranges and inconsistent combinations. Warn for **each** missing defaulted field. Update `config.toml` and tests together; a complete current example must parse without warnings.
-- Preserve config paths, keys, types and defaults, CLI flags and exit meanings, event identifiers, hook arguments and urgency values. Text for humans is not a machine interface. New event identifiers are additive. Keep released fixtures in `tests/compat/` immutable. Add a fixture for each new schema and run old fixtures against the current binary.
-- Deprecate before removing. Keep the old spelling or behavior working, warn with the replacement and exact removal release, and document both in `CHANGELOG.md`. Reject conflicting old and new settings. A breaking change needs explicit approval, a major version bump (minor before 1.0), a migration example and an explicit compatibility test for the new boundary. Never silently reinterpret existing input.
-- Use established, maintained dependencies with a test suite. Justify new runtime dependencies, check their enabled features and native requirements, and review `Cargo.lock` changes. Keep the lockfile tracked. Keep package metadata, version, README and changelog consistent.
-- Keep `cargo build` and `cargo test` independent of packaging and release tools. Do not require a Git checkout, network service, Python or a notification server for normal builds. Keep `make check` easy to run locally.
-- Preserve existing attributions. Mark new first-party files with accurate SPDX copyright and license identifiers: Apache-2.0 for the application, 0BSD for Arch recipes and their packaging helpers. Do not edit generated lockfiles, license texts or compatibility fixtures to add headers. Review dependency notices on every lockfile change.
-- Read `RELEASING.md` before changing distribution or release automation. Never put a `PKGBUILD` in the repository root: `makepkg -C` can delete the Rust source directory. Use one recipe source for all Arch variants. Do not hand-edit exported AUR files. Never create or push release tags, publish packages or handle signing keys without the owner's explicit authorization for that operation.
+Subscribe before reading the initial state so changes during startup can be observed.
+Do not add polling, recurring wakeups, active connectivity probes or background scans.
+Filter irrelevant events early and bound queues, timeouts and retained state.
+When changing a hot path, compare idle wakeups and work per event before and after the change.
+
+Give each fact a single authority.
+A new source owns its subscriptions, state and transition tests, and sends `Event` values through `Tx`.
+Register it in `src/main.rs` and `src/config.rs`.
+Reuse `src/bus.rs` for system services and keep external protocol formatting and process management in `src/delivery.rs`.
+
+Never infer a state transition from a failed read.
+Distinguish unknown state, an unavailable service and a confirmed disconnection.
+Suppress duplicates, discard removed objects and rebuild state when a service changes owners.
+If an optional service is missing, keep the other sources running.
+Report failures with enough context to act on them, without repeating the same warning.
+
+## Configuration and compatibility
+
+Validate the entire TOML file before starting any source or output.
+Reject unknown keys at every depth, wrong types, invalid ranges and inconsistent combinations.
+Warn for **each** missing field that takes a default.
+Update `config.toml` and the tests together so the complete example always parses without warnings.
+
+Preserve configuration paths, keys, types and defaults, CLI flags, exit codes and their meanings, event identifiers, hook arguments and urgency values.
+New identifiers are additive; display text is not a machine interface.
+Keep released fixtures in `tests/compat/` immutable.
+Add a fixture for each new schema and run old fixtures against the current binary.
+
+Deprecate before removing anything.
+Keep the old spelling or behavior working and name the replacement and exact removal release in both the warning and `CHANGELOG.md`.
+Reject conflicting old and new settings and never silently reinterpret existing input.
+
+A breaking change needs explicit approval, a major version bump (minor before 1.0), a migration example and an explicit compatibility test for the new boundary.
+
+## Builds and distribution
+
+Keep `cargo build` and `cargo test` independent of packaging and release tools.
+Normal builds must work without a Git checkout, network service, Python or notification server.
+Keep `make check` easy to run locally.
+
+Use established, maintained dependencies with a test suite.
+Justify new runtime dependencies and check their enabled features and native requirements.
+Keep `Cargo.lock` tracked and review both the diff and dependency notices whenever it changes.
+Keep package metadata, version, README and changelog consistent.
+
+Preserve existing attributions and add accurate SPDX copyright and license identifiers to new first-party files.
+Use Apache-2.0 for the application and 0BSD for Arch recipes and their packaging helpers.
+Do not add headers to generated lockfiles, license texts or compatibility fixtures.
+
+Read `RELEASING.md` before changing distribution or release automation.
+Never put a `PKGBUILD` in the repository root: `makepkg -C` can delete the Rust source directory.
+Use one recipe source for all Arch variants and never hand-edit exported AUR files.
+
+Never create or push release tags, publish packages or handle signing keys without the owner's explicit authorization for that operation.
+
+## Writing for readers
+
+Use concise English in code, documentation and commit messages.
+Start the README with what people can do with Syschime.
+Keep setup, usage and troubleshooting guidance there.
+Keep release procedures in `RELEASING.md`, user-visible changes in `CHANGELOG.md` and design decisions in tests or commit messages.
+An implementation requirement belongs in user documentation only if it affects the reader's choices or expectations.
+Do not maintain a development diary.
+
+Write in plain, natural English and keep related ideas together.
+Use a longer sentence when it makes a connection clearer, and a concrete example when it saves the reader from guessing.
+In Markdown prose, start each sentence on a new source line and use blank lines between paragraphs.
+
+Put prerequisites before the action they apply to.
+Show shell commands one at a time and explain what each does.
+Keep safeguards against data loss.
+In a checklist, give each item one outcome the reader can verify.
 
 ## Verification and delivery
 
-- Run `make check` before proposing a change. For behavior changes, add focused transition and failure tests. Include duplicates, out-of-order signals, startup, removal and reconnection where relevant. For D-Bus integration use a private bus, not the developer's desktop. Never modify real network, radio or power state in automated tests.
-- For installation or release changes, build with `cargo build --release --locked`, verify a staged `make install DESTDIR=...`, and run `make arch` on Arch as an ordinary user. Inspect the package contents. Do not install or enable services on the build host. Report hardware paths not exercised on a laptop.
-- Keep commits atomic. Obtain independent review of the final diff before integration into `main`, with specialist review for privilege boundaries, process execution, concurrent delivery or subscription races. Resolve blocking findings and recheck affected paths. Do not merge on a failed or missing required check.
-- Keep operational guidance in the README, changes for users in the changelog and decisions in tests or commit messages. Do not maintain a development diary.
+Run `make check` before proposing a change.
+For behavior changes, add focused transition and failure tests covering duplicates, out-of-order signals, startup, removal and reconnection where relevant.
+Use a private bus for D-Bus integration tests, never the developer's desktop.
+Automated tests must not change the host's network, devices, radios or power settings.
+
+For installation or release changes, run `cargo build --release --locked` and verify a staged `make install DESTDIR=...`.
+For those changes, also run `make arch` on Arch as an ordinary user and inspect the package contents.
+Do not install or enable services on the build host.
+Report which hardware paths you could not exercise on a laptop.
+
+Keep commits atomic.
+Before integrating into `main`, obtain an independent review of the final diff.
+Changes to privilege boundaries, process execution, concurrent delivery or subscription races require specialist review.
+Resolve blocking findings and recheck affected paths.
+Do not merge on a failed or missing required check.

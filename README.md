@@ -1,119 +1,288 @@
 <!-- SPDX-FileCopyrightText: 2026 Kirill Belousov -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# syschime
+# Syschime
 
-Syschime monitors Linux hardware, network and battery changes. It sends events to your existing notification daemon, runs a script, or does both. **It is not a notification server.**
+Syschime is a small Linux utility that lets you know when you plug in a USB device, connect Bluetooth headphones, lose your network connection or run low on battery.
 
-It runs as your user on desktops and laptops. It listens to udev and D-Bus without polling. It does not mount drives, control radios, scan Wi-Fi or probe the Internet. Wayland and X11 use the same session D-Bus API. A full desktop environment and a system tray are not required. Run one instance per session.
+Syschime works with your existing notification daemon, such as swaync, rather than replacing it.
+You can have it run a script for each event instead, or use both.
+
+## Why I wrote it
+
+I'm blind, and I have quite a few little USB dongles that feel more or less identical.
+
+Is this the receiver for my keyboard?
+Which keyboard?
+Or is it the one for my headphones?
+Maybe it's a Wi-Fi adapter.
+Or a hardware license key for some ancient piece of software.
+
+Sometimes I'd just like to plug the thing in and have my screen reader tell me what it is.
+
+I use niri with swaync and no desktop environment.
+To get all the notifications I wanted, I would have needed batsignal, nm-applet, blueman-applet, udiskie and probably a few other utilities.
+I didn't really need most of what those programs do.
+I just wanted the notifications.
+
+So I wrote Syschime.
+Now I have one small program and one config file.
+I use chezmoi to keep that file under version control along with the rest of my dotfiles.
+
+I wanted to keep memory use low and save battery power, so Syschime listens for events from udev and D-Bus instead of periodically checking on your devices.
+
+And yes, it's written in Rust.
 
 ## Install
+
+Syschime runs as your user on Wayland or X11, with or without a desktop environment or system tray.
+For desktop notifications, you'll need a notification daemon running in the same session.
+Syschime uses NetworkManager for network events, BlueZ for Bluetooth and UPower for batteries.
+You only need the services for the [sources you want to monitor](#choose-what-to-monitor).
+
+Choose [Arch Linux](#arch-linux) for a package that includes a systemd user service, or [Cargo](#cargo) to install just the binary.
+Both methods start from a local checkout.
+If you don't have one yet, install Git first, then run:
 
 ```sh
 git clone https://github.com/cyrmax/syschime.git
 cd syschime
 ```
 
-### Arch Linux (from a project checkout)
+### Arch Linux
 
-Install `base-devel` and `git`. To build, resolve missing dependencies and install from the current checkout, run this as an ordinary user:
+Install `base-devel` and use an ordinary user account for the build.
+You only need elevated privileges to install dependencies and the package.
 
-```sh
-(cd packaging/arch && makepkg -Csi)
-```
-
-Keep `makepkg` in that directory. **Do not move `PKGBUILD` to the project root:** `-C` removes the build's `src/` directory. Only dependency and package installation need elevated privileges.
-
-To build without installing, have stable Rust with Cargo, `systemd-libs` and `dbus` available, then run:
+From the repository root, go to the directory containing the package recipe:
 
 ```sh
-make arch
+cd packaging/arch
 ```
 
-Both commands use the same local recipe, including uncommitted source changes. The output follows `makepkg.conf` (`packaging/arch/` by default). Run `sudo pacman -U /path/to/syschime-0.1.0-1-x86_64.pkg.tar.zst` with the printed **main** package path. A separate debug package is optional.
+**Keep `PKGBUILD` in `packaging/arch`.**
+The `-C` option deletes the build's `src/` directory, which would be the Rust source directory if you moved the recipe to the repository root.
 
-If the same version is already built, `makepkg -i` can reuse the old package. To rebuild after local edits, use `make arch MAKEPKG_FLAGS=-f` or `(cd packaging/arch && makepkg -Cfsi)`.
+Once you're in `packaging/arch`, build and install the package:
 
-The package installs the binary, a systemd user unit, documentation, license notices and an example at `/usr/share/doc/syschime/config.toml`. It does not enable the unit or change your configuration.
+```sh
+makepkg -Csi
+```
 
-For all sources and desktop delivery, have `networkmanager`, `bluez`, `upower` and a notification server installed. Use the existing services on your system. Do not start a second network manager. Without a given service, its monitor waits for the service to appear. Syschime requests UPower activation once if needed.
+If you've edited the sources since building the same version, use `makepkg -Cfsi` to force a rebuild instead of reinstalling the old package.
+The package leaves your configuration alone and doesn't enable the service.
 
-### Build with Cargo on Linux
+### Cargo
 
-Install current stable Rust, a C toolchain, pkg-config and libudev development files (`libudev-dev` on Debian). For development, run `cargo build`. For an optimized build, run `cargo build --release --locked` and use `target/release/syschime`. Neither command requires Make, Python or a running desktop session.
-
-To install only the binary in `~/.cargo/bin`:
+Install stable Rust with Cargo, a C toolchain, pkg-config and the libudev development files (`libudev-dev` on Debian).
+From the repository root, run:
 
 ```sh
 cargo install --locked --path .
 ```
 
-From a project checkout, run `make install DESTDIR="$PWD/target/stage"` to stage the complete installation without writing to `/usr`. With the default paths, the application files match those in the Arch package. Only pacman tracks them for upgrades and removal. Package flags and debug symbol handling can change the binary. Standard library notices come from the Rust toolchain used for each build. If your distribution stores them elsewhere, set `RUST_STD_NOTICE` and `RUST_UNICODE_NOTICE` to the matching `COPYRIGHT-library.html` and `Unicode-3.0.txt` files.
+Make sure Cargo's binary directory (usually `~/.cargo/bin`) is on your `PATH`.
 
-## Configure and run
+## Try it
 
-The example contains every default. From the repository, copy it once. Keep an existing file if you already manage it with a dotfile tool.
+If you already have a Syschime configuration, keep it and skip the copy step.
+Otherwise, start with [config.toml](config.toml), which shows all the defaults.
+
+The commands below assume the usual configuration directory.
+If you've set `XDG_CONFIG_HOME` to an absolute path, use that directory instead of `~/.config`.
 
 ```sh
-dir="${XDG_CONFIG_HOME:-$HOME/.config}/syschime"
-mkdir -p "$dir"
-test -e "$dir/config.toml" || cp config.toml "$dir/config.toml"
+mkdir -p ~/.config/syschime
+```
+
+If you installed the Arch package, copy the installed example:
+
+```sh
+cp -i /usr/share/doc/syschime/config.toml ~/.config/syschime/
+```
+
+If you installed with Cargo, copy it from the repository root instead:
+
+```sh
+cp -i config.toml ~/.config/syschime/
+```
+
+For desktop notifications, start your notification daemon now.
+If you only want to [run a script](#run-a-script), set `desktop = false` and enter the script's absolute path under `[delivery]` before testing.
+
+Check the configuration:
+
+```sh
 syschime --check-config
+```
+
+You should see `Configuration is valid.`
+Now send a real test event to every output you've enabled:
+
+```sh
 syschime --test-notification
 ```
 
-Start a notification server such as SwayNotificationCenter (`swaync`) in the same session before testing desktop delivery. If you only use a script, set `desktop = false` and provide its absolute path first. `--test-notification` sends a real `syschime.test` event without starting any monitors.
+Look for a notification titled “Syschime test notification” or check that your script received `syschime.test`.
+This command exits without starting any monitors.
 
-Run `syschime` in the foreground, or start it from niri with `spawn-at-startup "syschime"`. If you installed the user unit, you can use systemd **instead**:
+To listen for changes, run Syschime in the foreground and try plugging in a USB device:
+
+```sh
+syschime
+```
+
+Syschime uses the device name Linux provides, so two identical receivers may still be hard to tell apart.
+Press Ctrl+C to stop.
+
+## Start at login
+
+Run just one instance per session.
+For example, in niri you can add this line to your compositor configuration:
+
+```kdl
+spawn-at-startup "syschime"
+```
+
+If you installed the systemd user service and your desktop starts `graphical-session.target`, you can use systemd **instead**:
 
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now syschime.service
+```
+
+To read the log for this boot:
+
+```sh
 journalctl --user -u syschime.service -b
 ```
 
-The unit starts automatically with `graphical-session.target`. If your compositor does not start that target, use its startup command instead. To stop using the unit, run `systemctl --user disable --now syschime.service`.
+Before switching back to compositor startup, stop and disable the service:
 
-For a different file use `syschime --config /path/to/config.toml --check-config` and pass the same `--config` when starting. Restart after editing. Status 0 means success, 2 means invalid arguments or configuration, and 1 means a runtime failure, including a failed test delivery. The running daemon reports delivery failures on stderr and continues monitoring. A fatal source error, such as a lost system bus, ends the process. The systemd unit restarts it on runtime failure, not on configuration errors.
+```sh
+systemctl --user disable --now syschime.service
+```
 
-### Configuration rules
+## Choose what to monitor
 
-See [config.toml](config.toml) for the complete schema. Syschime reads `$XDG_CONFIG_HOME/syschime/config.toml` or `~/.config/syschime/config.toml` if the base directory is unset or relative. A missing default file is equivalent to an empty file. Each omitted field produces a warning and uses its default. An explicitly requested file must be readable.
+Set any entry under `[sources]` to `false` to turn it off.
+If a service is missing, Syschime waits for it while the other monitors keep working.
+For UPower, it also asks D-Bus to start the service once.
 
-Unknown keys at any depth, duplicate keys, wrong types and invalid values stop startup before any source or output runs. Enable at least one source and one output. Battery thresholds are integer percentages with `0 <= critical < low < full <= 100`. The output timeout is 1–60 seconds. It does not control how long a notification stays visible.
+Syschime normally reports changes, not a list of everything already connected at startup.
+When a service restarts, Syschime reads its current state again.
+It can miss changes while the service is down or while reading that state.
 
-### Script interface
+### Hardware (`hardware`)
 
-Set `delivery.script` to an absolute path to a trusted executable file. Use an empty string to disable it. Syschime passes four positional arguments, with no shell expansion and no input on stdin:
+Syschime listens to udev for USB connections, disconnections and changes in authorization or configuration.
+When udev identifies a USB device as storage only, Syschime reports the disk rather than announcing the same drive twice.
+You won't get a notification for every partition or mount, and Syschime doesn't mount drives for you.
+It also reports media changes, for example when you insert a disc.
 
-1. Event identifier, for example `battery.critical`.
-2. Title.
-3. Message body.
-4. Urgency: `normal` or `critical`.
+A device with several functions can produce several events.
+Syschime also recognizes joysticks behind a receiver, PCI hotplug, non-USB Bluetooth controllers and radio switch changes reported through rfkill.
+A firmware switch that produces no kernel event is invisible to Syschime.
 
-For example, save this as an executable file with a shebang to print event types and urgency to the terminal or journal:
+### Network (`network`)
+
+With NetworkManager, you can tell the difference between plugging in an Ethernet cable, joining Wi-Fi, getting an IP address and reaching the Internet.
+Syschime reports connection activation and failures, IPv4 and IPv6 address changes and DHCPv4 and DHCPv6 configuration changes.
+Renewing a lease with unchanged options doesn't trigger another notification.
+
+NetworkManager decides whether access is full, limited or behind a captive portal.
+If those reports are missing, check whether NetworkManager's connectivity checks are enabled.
+Syschime doesn't probe the Internet or scan for Wi-Fi networks itself.
+
+If you use another network manager, disable this source rather than starting a second one.
+
+### Bluetooth (`bluetooth`)
+
+BlueZ reports adapter, connection and pairing changes.
+Some versions also report why a device disconnected.
+Syschime can't see private replies to another program's pairing requests, so it can't report every pairing error.
+It ignores discovery and signal strength changes.
+
+### Batteries (`power`)
+
+Syschime reports individual laptop and peripheral batteries that UPower knows about, without adding a separate alert for the combined charge.
+If your headphones don't show up in `upower -e`, Syschime can't monitor their battery.
+Some devices report only broad levels such as “low” or “full”.
+
+Under `[battery]`, use whole percentages from 0 to 100.
+Set `critical` below `low` and `low` below `full`.
+
+Syschime also uses UPower warnings and explicit empty or full readings.
+A critical or empty battery can trigger a warning as soon as Syschime starts.
+
+When precise readings are available, the charge has to move two percentage points back from a threshold before the same alert can repeat.
+For example, with `low = 15`, a battery bouncing between 15% and 16% won't keep triggering low battery alerts.
+
+## Run a script
+
+Set `script` under `[delivery]` to the absolute path of a trusted executable file.
+Set `script` to an empty string to disable it.
+Syschime runs the file directly with your permissions, so don't enter a command line, arguments, `~` or `$HOME`.
+
+Your script gets four arguments and no input on stdin:
+
+1. `$1`: event identifier, such as `battery.critical`.
+2. `$2`: notification title.
+3. `$3`: message body.
+4. `$4`: urgency, either `normal` or `critical`.
+
+To see what arrives, save this as `show-event`:
 
 ```sh
 #!/bin/sh
 printf '%s: %s\n' "$4" "$1"
 ```
 
-Use `chmod +x` on the file. Do not enter a command line, arguments, `~` or `$HOME` in `script`. The hook runs with your permissions. Treat all text as untrusted; quote arguments and never evaluate them as commands. Notifications and hook arguments may contain SSIDs, IP addresses and device names. Keep hooks short and in the foreground. An overdue hook and descendants in its process group are terminated. Both outputs are attempted independently for each event. Events are not persisted or replayed.
+Make the file executable with `chmod +x show-event`.
+Replace the `script` line under `[delivery]` with the path to your file, for example:
 
-## Event sources and limits
+```toml
+script = '/home/alex/show-event'
+```
 
-Each switch in `[sources]` controls one subscription. Disable sources you do not use. Syschime has no periodic state checks. The services it listens to may perform their own checks. No system service needs to run as part of syschime itself.
+Run `syschime --test-notification`.
+You should see `normal: syschime.test` in your terminal.
 
-- **`hardware` — udev.** Physical USB add/remove and reported changes to authorization or configuration. Whole disks and media changes are distinct from partitions and mount events. Storage-only USB parents are suppressed when udev identifies them. Composite hardware can produce more than one meaningful event. Also covers PCI hotplug, joystick input nodes (including controllers behind a receiver), non-USB Bluetooth controllers and reported rfkill changes. Firmware switches that produce no kernel event are invisible.
-- **`network` — NetworkManager.** Physical Ethernet carrier, Wi-Fi association, activation and failures, DHCPv4/v6 configuration, IPv4/v6 addresses and global connectivity. A link alone does not mean Internet access. Connectivity is NetworkManager's assessment, including captive portal and limited states. Check its connectivity-check configuration if results are missing. Syschime makes no additional requests to the Internet.
-- **`bluetooth` — BlueZ.** Adapter state, device connection and pairing changes, and disconnect errors on BlueZ versions that publish reasons. A passive observer cannot see a private error reply to another client's pairing request. Discovery and signal strength changes are not notifications.
-- **`power` — UPower.** Laptop and peripheral batteries exposed by UPower, not an aggregate plus each individual battery. A wireless device must expose its battery to the system. Some devices report coarse levels instead of percentages. UPower warnings and explicit empty/full states also count. Critical and empty readings can trigger alerts at startup. Ordinary startup snapshots do not generate a list of connected devices.
+### Match the identifier, not the title
 
-Service restarts cause a new snapshot, not an event history replay. Changes while a service is unavailable or while its state is being read may not be visible. Battery alerts rearm after a two-percentage-point recovery where precise levels are available. DHCP renewals with unchanged options do not produce a new notification.
+Suppose you have a command called `play-alert` that plays a sound.
+Matching the title is fragile because the wording may change between releases:
+
+```sh
+if [ "$2" = "Battery critical" ]; then
+    play-alert
+fi
+```
+
+Use the stable identifier instead:
+
+```sh
+if [ "$1" = "battery.critical" ]; then
+    play-alert
+fi
+```
+
+Notifications and script arguments can contain device names, Wi-Fi network names and IP addresses.
+Quote arguments and never evaluate their contents as commands.
+
+### Delivery and timeouts
+
+Keep scripts in the foreground.
+If a script exceeds `delivery.timeout_seconds` (1–60 seconds), Syschime terminates it and its descendants in the same process group.
+
+The timeout applies separately to each output, not to how long a notification stays visible.
+Syschime tries both enabled outputs even if one fails.
+It doesn't store or replay events.
 
 ### Event identifiers
 
-The full identifier is the prefix followed by a dot and one suffix from its row.
+Join a prefix and suffix with a dot, for example `network.wifi.associated`.
+New identifiers can appear in any release, so let your script ignore events it doesn't recognize.
 
 | Prefix | Suffixes |
 | --- | --- |
@@ -125,25 +294,76 @@ The full identifier is the prefix followed by a dot and one suffix from its row.
 | `battery` | `low`, `critical`, `empty`, `full` |
 | `syschime` | `test` |
 
-Use identifiers, not display text, in scripts. See [CHANGELOG.md](CHANGELOG.md) for the compatibility and deprecation policy.
+## Configuration and troubleshooting
 
-## Verification
+Syschime reads `$XDG_CONFIG_HOME/syschime/config.toml`, falling back to `~/.config/syschime/config.toml` if `XDG_CONFIG_HOME` is unset or relative.
+A missing default file counts as an empty file.
+Syschime warns about each missing field and uses its default.
 
-Run `cargo test --locked` with `dbus-daemon` available. From a project checkout, `make check` also checks formatting and runs Clippy. Automated tests must not change the host's network, devices or power settings.
+If you use a different file, pass its path to `--config`.
+Check it first:
 
-On a real system, start in the foreground with the example hook. Check one source at a time:
+```sh
+syschime --config /path/to/config.toml --check-config
+```
 
-1. Insert and safely remove a USB drive. Expect disk events, not one notification per partition. Try a non-storage USB device and a hardware radio or controller switch.
-2. Compare Ethernet carrier or Wi-Fi association with DHCP, address and connectivity updates. A captive network should not be reported as full Internet access unless NetworkManager reports it that way.
-3. Pair, connect and disconnect a Bluetooth device. Check whether `upower -e` lists its battery. Compare charging transitions with `upower --monitor-detail`. Test low thresholds by adjusting the configuration, not by draining a battery to zero.
-4. Restart syschime and check for duplicate alerts. Disable the hook and repeat `--test-notification` with your notification daemon. Disable overlapping notifications from other applets if needed.
+If the check succeeds, start Syschime with the same file:
 
-## Development and authorship
+```sh
+syschime --config /path/to/config.toml
+```
 
-Kirill Belousov conceived Syschime and defines its requirements and release decisions. AI coding agents work on architecture, implementation, automated tests, code review and documentation under his direction. Agent reviews and automated checks do not replace testing on physical hardware.
+An explicitly selected file must be readable.
+Unknown or duplicate keys, wrong types and invalid values stop startup before any monitor or output runs.
+Enable at least one source and one output.
+Restart Syschime after editing the file.
 
-See [RELEASING.md](https://github.com/cyrmax/syschime/blob/main/RELEASING.md) for version tags, release assets and the stable and Git AUR recipes. These tools are not required to build or test the application.
+### Exit codes
+
+- `0`: success.
+- `1`: runtime failure, including a failed test notification.
+- `2`: invalid arguments or configuration.
+
+During normal operation, Syschime reports delivery failures on stderr and keeps listening.
+A fatal error such as losing the system bus stops the process.
+The systemd service restarts it after a runtime failure, but not after a configuration error.
+
+See the [compatibility policy](CHANGELOG.md#compatibility-policy) for details on changes to configuration and script interfaces.
+
+## Development
+
+I develop Syschime with the help of AI coding agents.
+The project is still young, and I'm particularly interested in feedback from people using it on different laptops, peripherals and desktop setups.
+
+### Build and test
+
+From the repository root, run `cargo build` for a development build or `cargo build --release --locked` for an optimized binary in `target/release/syschime`.
+
+With `dbus-daemon` installed, run `cargo test --locked`.
+To check formatting and run Clippy as well, use `make check`.
+The D-Bus tests use a private bus.
+
+### Try it on your hardware
+
+Run Syschime in the foreground with the [example script](#run-a-script) so you can see the event identifiers.
+If another applet also sends notifications, check which program sent each one.
+
+- Insert and safely remove a USB drive and check for disk events rather than one event per partition.
+- Try a non-storage USB device, a controller or a hardware radio switch.
+- Compare Ethernet or Wi-Fi events with DHCP, address and connectivity changes reported by NetworkManager.
+- Pair, connect and disconnect a Bluetooth device and check the order of the events.
+- Compare battery alerts with `upower --monitor-detail`.
+  Test low thresholds by adjusting the configuration, not by draining a battery to zero.
+- Restart Syschime and check for unexpected duplicate alerts.
+- Disable the script and repeat `--test-notification` with desktop notifications enabled.
+
+For package builds, staged installations, version tags and AUR recipes, see [RELEASING.md](https://github.com/cyrmax/syschime/blob/main/RELEASING.md).
 
 ## License
 
-Syschime is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution and [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) for dependency licenses. Binary distributors should also include the Rust standard library notices for their toolchain, as `make install` does. The Arch packaging recipes and their helper scripts in `packaging/arch/` are separately licensed under [0BSD](https://github.com/cyrmax/syschime/blob/main/packaging/arch/LICENSE). That exception does not change the license of the application they build.
+Syschime is licensed under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE) for attribution and [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) for dependency licenses.
+Binary distributors should include the Rust standard library notices for their toolchain, as `make install` does.
+
+The Arch recipes and their helper scripts in `packaging/arch/` use the [0BSD license](https://github.com/cyrmax/syschime/blob/main/packaging/arch/LICENSE).
+This applies to the packaging files, not to Syschime itself.

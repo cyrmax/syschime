@@ -1,24 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Kirill Belousov
 
-# Omitted keys warn and use the defaults shown here.
-# Disable an individual source with false.
+# If you omit a setting, Syschime warns you and uses the default shown here.
+
+# Set a source to false to turn it off.
+# Keep at least one source enabled.
 [sources]
 hardware = true
 network = true
 bluetooth = true
 power = true
 
-# Percentages: critical < low < full <= 100.
+# Use whole percentages from 0 to 100, with critical below low and low below full.
 [battery]
 critical = 5
 low = 15
 full = 100
 
 [delivery]
+# Enable desktop notifications, run a script, or do both.
 desktop = true
-# Empty disables the hook. Otherwise use an absolute path to an executable file.
-# Arguments: kind, title, body, urgency (normal or critical). No stdin or shell.
+
+# Enter the absolute path to an executable file, or leave it empty to disable the script.
+# The script receives four arguments: event identifier, title, body and urgency.
+# Urgency is either normal or critical.
+# Syschime runs the script directly, without a shell or input on stdin.
 script = ''
-# Seconds (1 to 60); bounds each output attempt, not notification lifetime.
+
+# Allow 1 to 60 seconds for each output to finish.
+# This doesn't affect how long a notification stays on screen.
 timeout_seconds = 5

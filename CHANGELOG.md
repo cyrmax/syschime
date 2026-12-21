@@ -5,15 +5,28 @@
 
 ## 0.1.0
 
-First version for testing on Linux desktops and laptops. No previously released configuration or deprecated fields.
+This is the first version of Syschime for testing on Linux desktops and laptops.
 
 - Monitor hardware and storage with udev, networking with NetworkManager, Bluetooth with BlueZ and battery levels with UPower.
 - Send desktop notifications, run a user-selected executable, or use both outputs.
-- Check the TOML configuration before starting. Reject invalid settings and unknown keys. Report defaults for missing keys.
-- Include a systemd user unit, an example configuration and Arch Linux packaging for local builds and releases.
+- Check your TOML configuration with `syschime --check-config` before starting any monitors.
+  Syschime rejects invalid settings and unknown keys and warns when it uses a default for a missing key.
+- Start Syschime with your graphical session using the included systemd user service.
+
+The source distribution includes an example configuration and an Arch Linux package recipe.
 
 ## Compatibility policy
 
-Configuration keys and defaults, CLI flags and exit meanings, event identifiers, hook arguments and urgency values are public interfaces. New event identifiers may appear in any release. Treat an unfamiliar event as an ordinary notification or ignore it. Titles and bodies are display text, not a data format.
+The following are public interfaces:
 
-Deprecated settings continue to work with a warning that names the replacement and removal release. A breaking change requires a migration note here and a new major version (a new minor version before 1.0). Released configuration fixtures remain in `tests/compat/`.
+- Configuration paths, keys, types and defaults.
+- Command-line flags, exit codes and their meanings.
+- Arguments passed to scripts, including event identifiers and urgency values.
+
+New event identifiers may appear in any release.
+If your script encounters an unfamiliar event, treat it as an ordinary notification or ignore it.
+Titles and bodies are display text, not a data format.
+
+Deprecated settings continue to work with a warning that names the replacement and the release in which the old setting will be removed.
+For a breaking change, we'll include a migration example here and bump the major version (the minor version before 1.0).
+We keep a copy of each released configuration in `tests/compat/` to test it against newer versions.
