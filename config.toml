@@ -9,6 +9,7 @@
 hardware = true
 network = true
 bluetooth = true
+# Watch external power and battery levels through UPower.
 power = true
 
 # Use whole percentages from 0 to 100, with critical below low and low below full.

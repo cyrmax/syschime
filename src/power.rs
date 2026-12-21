@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 Kirill Belousov
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Result, anyhow};
 use zbus::{
@@ -21,6 +21,10 @@ const DBUS: &str = "org.freedesktop.DBus";
 const DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 const DEVICE: &str = "org.freedesktop.UPower.Device";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const LINE_POWER: u32 = 1;
+const ONLINE: &str = "Online";
+const POWER_READ_TIMEOUT: Duration = Duration::from_secs(8);
+const DISPLAY_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const KEYS: &[&str] = &[
     "Type",
     "IsPresent",
@@ -228,53 +232,87 @@ fn text<'a>(properties: &'a Properties, key: &str) -> Option<&'a str> {
     (!value.trim().is_empty()).then_some(value)
 }
 
+// One online supply is conclusive; all potentially relevant supplies must be
+// known before we can report that no line power is available.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum LinePower {
+    Offline,
+    #[default]
+    Unknown,
+    Online,
+}
+
+impl LinePower {
+    fn from_properties(properties: &Properties) -> Self {
+        match uint(properties, "Type") {
+            Some(LINE_POWER) => match properties.get(ONLINE).and_then(|v| bool::try_from(v).ok()) {
+                Some(true) => Self::Online,
+                Some(false) => Self::Offline,
+                None => Self::Unknown,
+            },
+            Some(_) => Self::Offline,
+            None => Self::Unknown,
+        }
+    }
+
+    fn observe(&mut self, current: Self) -> bool {
+        if current == Self::Unknown {
+            return false;
+        }
+        let previous = std::mem::replace(self, current);
+        previous != Self::Unknown && previous != current
+    }
+
+    fn event(self, percent: Option<f64>) -> Option<Event> {
+        let (kind, title) = match self {
+            Self::Online => ("power.external_connected", "External power connected"),
+            Self::Offline => ("power.external_disconnected", "External power disconnected"),
+            Self::Unknown => return None,
+        };
+        let body = percent.map_or_else(String::new, |value| format!("Battery: {value:.1}%"));
+        Some(Event::new(kind, title, body))
+    }
+}
+
 #[derive(Default)]
 struct Monitor {
     devices: HashMap<OwnedObjectPath, Entry>,
     needs_baseline: bool,
+    external: LinePower,
+    warned_external: bool,
+    warned_display: bool,
 }
 
 impl Monitor {
     async fn baseline(&mut self, service: &Service, settings: Battery) -> Result<Vec<Event>> {
-        let reply = match service
-            .connection()
-            .call_method(
-                Some(service.owner()),
-                ROOT,
-                Some(UPOWER),
-                "EnumerateDevices",
-                &(),
-            )
-            .await
-        {
-            Ok(reply) => {
-                verify_sender(&reply, service.owner())?;
-                reply
-            }
-            Err(error) if transient(&error) => {
-                self.needs_baseline = true;
-                return Ok(Vec::new());
-            }
-            Err(error) => return Err(rpc_error("enumerating UPower devices", error)),
+        let Some(paths) = device_paths(service).await? else {
+            self.needs_baseline = true;
+            return Ok(Vec::new());
         };
-        let paths: Vec<OwnedObjectPath> = reply
-            .body()
-            .deserialize()
-            .map_err(|_| anyhow!("invalid UPower EnumerateDevices reply"))?;
         // A failed read partway through enumeration must not commit a partial baseline.
+        let mut external = LinePower::Offline;
         let mut snapshot = Vec::new();
-        for path in paths
-            .into_iter()
-            .filter(|path| path.as_str() != DISPLAY_DEVICE)
-        {
+        for path in paths {
             match get_all(service, path.as_str()).await? {
-                Lookup::Found(properties) => snapshot.push((path, properties)),
-                Lookup::Missing => {}
+                Lookup::Found(properties) => {
+                    external = external.max(LinePower::from_properties(&properties));
+                    snapshot.push((path, properties));
+                }
+                Lookup::Missing => external = external.max(LinePower::Unknown),
                 Lookup::Unavailable => {
                     self.needs_baseline = true;
                     return Ok(Vec::new());
                 }
             }
+        }
+        if self.external == LinePower::Unknown {
+            // A torn offline baseline would otherwise make the next online read
+            // look like a connection even when one supply was online throughout.
+            self.external = if external == LinePower::Offline {
+                self.read_external(service, false).await
+            } else {
+                external
+            };
         }
         Ok(self.install_baseline(snapshot, settings))
     }
@@ -319,9 +357,87 @@ impl Monitor {
         }
     }
 
+    fn device_type(&self, path: &ObjectPath<'_>) -> Option<u32> {
+        self.devices
+            .get(path)
+            .and_then(|entry| uint(&entry.properties, "Type"))
+    }
+
+    fn may_supply_power(&self, path: &ObjectPath<'_>) -> bool {
+        self.device_type(path).is_none_or(|kind| kind == LINE_POWER)
+    }
+
+    async fn read_external(&mut self, service: &Service, confirm_offline: bool) -> LinePower {
+        let sample = async {
+            let current = sample_external(service).await?;
+            if confirm_offline && current == LinePower::Offline {
+                // Sequential reads can straddle a handover between two adapters.
+                sample_external(service).await
+            } else {
+                Ok(current)
+            }
+        };
+        match tokio::time::timeout(POWER_READ_TIMEOUT, sample).await {
+            Ok(Ok(current)) => current,
+            Ok(Err(error)) => {
+                warn_once(&mut self.warned_external, error);
+                LinePower::Unknown
+            }
+            Err(_) => {
+                warn_once(
+                    &mut self.warned_external,
+                    "reading UPower line power timed out",
+                );
+                LinePower::Unknown
+            }
+        }
+    }
+
+    async fn external_change(&mut self, service: &mut Service, settings: Battery) -> Option<Event> {
+        if service.recheck_pending() {
+            return None;
+        }
+        let current = self
+            .read_external(service, self.external != LinePower::Offline)
+            .await;
+        let mut next = self.external;
+        if !next.observe(current) {
+            self.external = next;
+            return None;
+        }
+        let percent =
+            match tokio::time::timeout(DISPLAY_READ_TIMEOUT, display_charge(service, settings))
+                .await
+            {
+                Ok(Ok(percent)) => percent,
+                Ok(Err(error)) => {
+                    warn_once(&mut self.warned_display, error);
+                    None
+                }
+                Err(_) => {
+                    warn_once(
+                        &mut self.warned_display,
+                        "reading UPower display battery timed out",
+                    );
+                    None
+                }
+            };
+        match service.owner_is_current().await {
+            Ok(true) => {
+                self.external = next;
+                current.event(percent)
+            }
+            Ok(false) => None,
+            Err(error) => {
+                warn_once(&mut self.warned_external, error);
+                None
+            }
+        }
+    }
+
     async fn signal(
         &mut self,
-        service: &Service,
+        service: &mut Service,
         message: Message,
         settings: Battery,
     ) -> Result<Vec<Event>> {
@@ -331,57 +447,136 @@ impl Monitor {
         let Some(path) = header.path() else {
             return Ok(Vec::new());
         };
-        match (interface, member) {
+        let (mut events, check_external) = match (interface, member) {
             (Some(UPOWER), Some("DeviceAdded" | "DeviceRemoved")) if path.as_str() == ROOT => {
                 let device: OwnedObjectPath = message.body().deserialize()?;
                 if device.as_str() == DISPLAY_DEVICE {
                     return Ok(Vec::new());
                 }
+                let previous_type = self.device_type(&device);
                 if self.needs_baseline {
-                    return self.baseline(service, settings).await;
-                }
-                if member == Some("DeviceRemoved") {
+                    let events = self.baseline(service, settings).await?;
+                    (
+                        events,
+                        previous_type == Some(LINE_POWER) || self.may_supply_power(&device),
+                    )
+                } else if member == Some("DeviceRemoved") {
                     self.devices.remove(&device);
-                    Ok(Vec::new())
+                    (
+                        Vec::new(),
+                        previous_type.is_none_or(|kind| kind == LINE_POWER),
+                    )
                 } else {
-                    self.refresh(service, &device, settings).await
+                    let events = self.refresh(service, &device, settings).await?;
+                    (
+                        events,
+                        previous_type == Some(LINE_POWER) || self.may_supply_power(&device),
+                    )
                 }
             }
-            (Some(PROPERTIES), Some("PropertiesChanged")) if path.as_str() != DISPLAY_DEVICE => {
+            (Some(PROPERTIES), Some("PropertiesChanged"))
+                if !matches!(path.as_str(), ROOT | DISPLAY_DEVICE) =>
+            {
                 let (interface, mut changed, invalidated): (String, Properties, Vec<String>) =
                     message.body().deserialize()?;
                 if interface != DEVICE {
                     return Ok(Vec::new());
                 }
+                let has = |key| changed.contains_key(key) || invalidated.iter().any(|k| k == key);
+                let check_external = ((has(ONLINE) || has("Type")) && self.may_supply_power(path))
+                    || uint(&changed, "Type") == Some(LINE_POWER)
+                    || invalidated.iter().any(|key| key == "Type");
                 changed.retain(|key, _| KEYS.contains(&key.as_str()));
                 let invalidated = invalidated.iter().any(|key| KEYS.contains(&key.as_str()));
-                if changed.is_empty() && !invalidated {
-                    return Ok(Vec::new());
-                }
-                if self.needs_baseline {
-                    return self.baseline(service, settings).await;
-                }
-                if invalidated {
-                    return self.refresh(service, path, settings).await;
-                }
-                let Some(entry) = self.devices.get_mut(path) else {
-                    return self.refresh(service, path, settings).await;
+                let events = if changed.is_empty() && !invalidated {
+                    Vec::new()
+                } else if self.needs_baseline {
+                    self.baseline(service, settings).await?
+                } else if invalidated {
+                    self.refresh(service, path, settings).await?
+                } else if let Some(entry) = self.devices.get_mut(path) {
+                    if let (Some(before), Some(after)) =
+                        (text(&entry.properties, "Serial"), text(&changed, "Serial"))
+                        && before != after
+                    {
+                        entry.latch = Latch::default();
+                    }
+                    entry.properties.extend(changed);
+                    entry
+                        .evaluate(path.as_str(), settings, false)
+                        .into_iter()
+                        .collect()
+                } else {
+                    self.refresh(service, path, settings).await?
                 };
-                if let (Some(before), Some(after)) =
-                    (text(&entry.properties, "Serial"), text(&changed, "Serial"))
-                    && before != after
-                {
-                    entry.latch = Latch::default();
-                }
-                entry.properties.extend(changed);
-                Ok(entry
-                    .evaluate(path.as_str(), settings, false)
-                    .into_iter()
-                    .collect())
+                (events, check_external)
             }
-            _ => Ok(Vec::new()),
+            _ => return Ok(Vec::new()),
+        };
+        if check_external {
+            events.extend(self.external_change(service, settings).await);
+        }
+        Ok(events)
+    }
+}
+
+fn warn_once(warned: &mut bool, error: impl std::fmt::Display) {
+    if !*warned {
+        eprintln!("syschime: {error}");
+        *warned = true;
+    }
+}
+
+async fn device_paths(service: &Service) -> Result<Option<Vec<OwnedObjectPath>>> {
+    let reply = match service
+        .connection()
+        .call_method(
+            Some(service.owner()),
+            ROOT,
+            Some(UPOWER),
+            "EnumerateDevices",
+            &(),
+        )
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) if transient(&error) => return Ok(None),
+        Err(error) => return Err(rpc_error("enumerating UPower devices", error)),
+    };
+    verify_sender(&reply, service.owner())?;
+    let mut paths: Vec<OwnedObjectPath> = reply
+        .body()
+        .deserialize()
+        .map_err(|_| anyhow!("invalid UPower EnumerateDevices reply"))?;
+    paths.retain(|path| path.as_str() != DISPLAY_DEVICE);
+    Ok(Some(paths))
+}
+
+async fn sample_external(service: &Service) -> Result<LinePower> {
+    let Some(paths) = device_paths(service).await? else {
+        return Ok(LinePower::Unknown);
+    };
+    let mut external = LinePower::Offline;
+    for path in paths {
+        let reading = match get_all(service, path.as_str()).await? {
+            Lookup::Found(properties) => LinePower::from_properties(&properties),
+            Lookup::Missing | Lookup::Unavailable => LinePower::Unknown,
+        };
+        external = external.max(reading);
+        if external == LinePower::Online {
+            break;
         }
     }
+    Ok(external)
+}
+
+async fn display_charge(service: &Service, settings: Battery) -> Result<Option<f64>> {
+    let Lookup::Found(properties) = get_all(service, DISPLAY_DEVICE).await? else {
+        return Ok(None);
+    };
+    Ok((uint(&properties, "Type") == Some(2))
+        .then(|| Reading::from_properties(&properties, settings)?.percent)
+        .flatten())
 }
 
 enum Lookup {
@@ -408,7 +603,7 @@ async fn get_all(service: &Service, path: &str) -> Result<Lookup> {
                 .body()
                 .deserialize()
                 .map_err(|_| anyhow!("invalid UPower GetAll reply"))?;
-            properties.retain(|key, _| KEYS.contains(&key.as_str()));
+            properties.retain(|key, _| key == ONLINE || KEYS.contains(&key.as_str()));
             Ok(if properties.is_empty() {
                 Lookup::Missing
             } else {
@@ -417,7 +612,7 @@ async fn get_all(service: &Service, path: &str) -> Result<Lookup> {
         }
         Err(error) if confirmed_missing(&error, service.owner()) => Ok(Lookup::Missing),
         Err(error) if transient(&error) => Ok(Lookup::Unavailable),
-        Err(error) => Err(rpc_error("reading UPower battery properties", error)),
+        Err(error) => Err(rpc_error("reading UPower device properties", error)),
     }
 }
 
@@ -464,8 +659,16 @@ pub async fn run(tx: Tx, settings: Battery) -> Result<()> {
                 Vec::new()
             }
             Update::Offline => Vec::new(),
-            Update::Online => monitor.baseline(&service, settings).await?,
-            Update::Signal(message) => monitor.signal(&service, message, settings).await?,
+            Update::Online => {
+                monitor.external = LinePower::Unknown;
+                monitor.baseline(&service, settings).await?
+            }
+            Update::Signal(message) => monitor.signal(&mut service, message, settings).await?,
+            Update::Recheck => monitor
+                .external_change(&mut service, settings)
+                .await
+                .into_iter()
+                .collect(),
         };
         for event in events {
             if tx.send(event).await.is_err() {
@@ -498,6 +701,65 @@ mod tests {
     fn observe(latch: &mut Latch, percent: f64, baseline: bool) -> Option<Notice> {
         let reading = Reading::from_properties(&properties(2, 2, percent), SETTINGS).unwrap();
         latch.update(&reading, SETTINGS, baseline)
+    }
+
+    #[test]
+    fn line_power_requires_a_line_device_and_a_valid_online_reading() {
+        let line = |online| {
+            Properties::from([("Type".into(), LINE_POWER.into()), (ONLINE.into(), online)])
+        };
+        assert_eq!(
+            LinePower::from_properties(&line(true.into())),
+            LinePower::Online
+        );
+        assert_eq!(
+            LinePower::from_properties(&line(false.into())),
+            LinePower::Offline
+        );
+        assert_eq!(
+            LinePower::from_properties(&line(0_u32.into())),
+            LinePower::Unknown
+        );
+        assert_eq!(
+            LinePower::from_properties(&Properties::new()),
+            LinePower::Unknown
+        );
+        let mut peripheral = properties(17, 1, 80.0);
+        peripheral.insert(ONLINE.into(), true.into());
+        assert_eq!(LinePower::from_properties(&peripheral), LinePower::Offline);
+        assert_eq!(
+            LinePower::Unknown.max(LinePower::Offline),
+            LinePower::Unknown
+        );
+        assert_eq!(LinePower::Unknown.max(LinePower::Online), LinePower::Online);
+    }
+
+    #[test]
+    fn line_power_notifies_once_per_confirmed_edge_and_seeds_each_generation() {
+        use LinePower::{Offline, Online, Unknown};
+        let mut last = LinePower::default();
+        for (reading, edge) in [
+            (Unknown, false),
+            (Online, false),
+            (Online, false),
+            (Unknown, false),
+            (Offline, true),
+            (Offline, false),
+            (Online, true),
+        ] {
+            assert_eq!(last.observe(reading), edge, "reading {reading:?}");
+        }
+        last = LinePower::default();
+        assert!(!last.observe(Offline));
+        assert!(last.observe(Online));
+        let disconnected = Offline.event(None).unwrap();
+        assert_eq!(disconnected.kind, "power.external_disconnected");
+        assert!(disconnected.body.is_empty());
+        assert!(!disconnected.urgent);
+        let connected = Online.event(Some(80.0)).unwrap();
+        assert_eq!(connected.kind, "power.external_connected");
+        assert_eq!(connected.body, "Battery: 80.0%");
+        assert!(!connected.urgent);
     }
 
     #[test]

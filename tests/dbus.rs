@@ -30,6 +30,9 @@ const UPOWER: &str = "org.freedesktop.UPower";
 const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 const BATTERY: &str = "/org/freedesktop/UPower/devices/battery_BAT0";
 const BATTERY_INTERFACE: &str = "org.freedesktop.UPower.Device";
+const DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
+const AC: &str = "/org/freedesktop/UPower/devices/line_power_AC";
+const USB_C: &str = "/org/freedesktop/UPower/devices/line_power_USB";
 const NM: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
 
@@ -89,25 +92,34 @@ impl Mock {
         })
     }
 
-    async fn replace_bluez(&mut self) -> Result<()> {
+    async fn replace_service(&mut self, name: &str) -> Result<()> {
         let replacement = Peer::connect(&self.system_address).await?;
         let bus = DBusProxy::new(&replacement.conn).await?;
         let mut lost = bus
-            .receive_name_owner_changed_with_args(&[(0, BLUEZ), (2, "")])
+            .receive_name_owner_changed_with_args(&[(0, name), (2, "")])
             .await?;
-        // Disconnect without replying to GetManagedObjects. Wait for the bus to
-        // retire the old owner before the replacement claims the name.
+        // Wait for the bus to retire the old owner before the replacement claims the name.
         self.system.conn.clone().close().await?;
         timeout(WAIT, lost.next())
             .await
-            .context("waiting for BlueZ owner loss")?
-            .context("BlueZ owner loss stream closed")?;
-        replacement.conn.request_name(BLUEZ).await?;
+            .with_context(|| format!("waiting for {name} owner loss"))?
+            .context("name owner loss stream closed")?;
+        replacement.conn.request_name(name).await?;
         self.system = replacement;
         Ok(())
     }
 
     async fn change(&self, path: &str, interface: &str, changed: Properties) -> Result<()> {
+        self.properties_changed(path, interface, changed, &[]).await
+    }
+
+    async fn properties_changed(
+        &self,
+        path: &str,
+        interface: &str,
+        changed: Properties,
+        invalidated: &[&str],
+    ) -> Result<()> {
         self.system
             .conn
             .emit_signal(
@@ -115,7 +127,49 @@ impl Mock {
                 path,
                 PROPERTIES,
                 "PropertiesChanged",
-                &(interface, changed, Vec::<&str>::new()),
+                &(interface, changed, invalidated),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn upower_paths(&mut self, paths: &[&str]) -> Result<()> {
+        let call = self
+            .system
+            .call(UPOWER_PATH, UPOWER, "EnumerateDevices")
+            .await?;
+        let paths = paths
+            .iter()
+            .map(|&path| OwnedObjectPath::try_from(path))
+            .collect::<zbus::zvariant::Result<Vec<_>>>()?;
+        self.system.conn.reply(&call.header(), &paths).await?;
+        Ok(())
+    }
+
+    async fn upower_properties(&mut self, path: &str) -> Result<Message> {
+        let call = self.system.call(path, PROPERTIES, "GetAll").await?;
+        ensure!(
+            call.body().deserialize::<&str>()? == BATTERY_INTERFACE,
+            "GetAll requested the wrong UPower device interface"
+        );
+        Ok(call)
+    }
+
+    async fn upower_device(&mut self, path: &str, properties: Properties) -> Result<()> {
+        let call = self.upower_properties(path).await?;
+        self.system.conn.reply(&call.header(), &properties).await?;
+        Ok(())
+    }
+
+    async fn upower_topology_changed(&self, signal: &str, path: &str) -> Result<()> {
+        self.system
+            .conn
+            .emit_signal(
+                None::<&str>,
+                UPOWER_PATH,
+                UPOWER,
+                signal,
+                &(OwnedObjectPath::try_from(path)?,),
             )
             .await?;
         Ok(())
@@ -321,7 +375,7 @@ async fn bluetooth_recovers_from_abandoned_snapshot_and_suppresses_duplicates() 
     run("bluetooth", BLUEZ, async |mock| {
         let manager = "org.freedesktop.DBus.ObjectManager";
         mock.system.call("/", manager, "GetManagedObjects").await?;
-        mock.replace_bluez().await?;
+        mock.replace_service(BLUEZ).await?;
         let baseline = mock
             .system
             .call("/", manager, "GetManagedObjects")
@@ -367,33 +421,10 @@ async fn bluetooth_recovers_from_abandoned_snapshot_and_suppresses_duplicates() 
 #[tokio::test]
 async fn upower_battery_thresholds_use_normal_and_critical_urgency() -> Result<()> {
     run("power", UPOWER, async |mock| {
-        let enumerate = mock
-            .system
-            .call(UPOWER_PATH, UPOWER, "EnumerateDevices")
-            .await?;
-        mock.system
-            .conn
-            .reply(
-                &enumerate.header(),
-                &vec![OwnedObjectPath::try_from(BATTERY)?],
-            )
-            .await?;
-        let baseline = mock.system.call(BATTERY, PROPERTIES, "GetAll").await?;
-        ensure!(
-            baseline.body().deserialize::<&str>()? == BATTERY_INTERFACE,
-            "GetAll requested the wrong battery interface"
-        );
-        let properties = Properties::from([
-            ("Type".into(), 2_u32.into()),  // Battery
-            ("State".into(), 2_u32.into()), // Discharging
-            ("IsPresent".into(), true.into()),
-            ("Percentage".into(), 50_f64.into()),
-            ("Model".into(), Str::from("Laptop battery").into()),
-        ]);
-        mock.system
-            .conn
-            .reply(&baseline.header(), &properties)
-            .await?;
+        for _ in 0..2 {
+            mock.upower_paths(&[BATTERY]).await?;
+            mock.upower_device(BATTERY, battery(2, 50.0)).await?;
+        }
         // Test the configured boundaries, which must be inclusive.
         for (percentage, title, body, urgency) in [
             (15.0, "Battery low", "Laptop battery: 15.0%", 1),
@@ -408,6 +439,233 @@ async fn upower_battery_thresholds_use_normal_and_critical_urgency() -> Result<(
             mock.notification(title, body, urgency).await?;
         }
         Ok(())
+    })
+    .await
+}
+
+fn line_power(online: bool) -> Properties {
+    Properties::from([
+        ("Type".into(), 1_u32.into()),
+        ("Online".into(), online.into()),
+    ])
+}
+
+fn battery(state: u32, percent: f64) -> Properties {
+    Properties::from([
+        ("Type".into(), 2_u32.into()),
+        ("IsPresent".into(), true.into()),
+        ("State".into(), state.into()),
+        ("Percentage".into(), percent.into()),
+        ("Model".into(), Str::from("Laptop battery").into()),
+    ])
+}
+
+fn online(online: bool) -> Properties {
+    Properties::from([("Online".into(), online.into())])
+}
+
+#[tokio::test]
+async fn upower_stays_quiet_if_a_supply_swap_straddles_startup() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        let ac = mock.upower_properties(AC).await?;
+        mock.upower_topology_changed("DeviceAdded", USB_C).await?;
+        mock.system
+            .conn
+            .reply(&ac.header(), &line_power(false))
+            .await?;
+        mock.upower_device(BATTERY, battery(5, 80.0)).await?;
+        // The offline confirmation and the queued addition see the new supply.
+        mock.upower_paths(&[USB_C, AC, BATTERY]).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+        mock.upower_paths(&[USB_C, AC, BATTERY]).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 15.0))
+            .await?;
+        mock.notification("Battery low", "Laptop battery: 15.0%", 1)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_confirms_offline_before_seeding_after_an_unknown_baseline() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, Properties::from([("Type".into(), 1_u32.into())]))
+            .await?;
+        mock.upower_device(BATTERY, battery(5, 80.0)).await?;
+
+        mock.change(AC, BATTERY_INTERFACE, online(false)).await?;
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(false)).await?;
+        mock.upower_device(BATTERY, battery(5, 80.0)).await?;
+        mock.upower_paths(&[USB_C, AC, BATTERY]).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+
+        mock.upower_topology_changed("DeviceAdded", USB_C).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+        mock.upower_paths(&[USB_C, AC, BATTERY]).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 15.0))
+            .await?;
+        mock.notification("Battery low", "Laptop battery: 15.0%", 1)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_reports_aggregate_line_power_without_relying_on_charging() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(USB_C, line_power(false)).await?;
+        mock.upower_device(BATTERY, battery(5, 80.0)).await?;
+
+        // The first pass straddles the swap (USB_C read before it goes online,
+        // AC read after it goes offline). Confirm before reporting disconnection.
+        mock.change(AC, BATTERY_INTERFACE, online(false)).await?;
+        mock.upower_paths(&[USB_C, AC, BATTERY]).await?;
+        mock.upower_device(USB_C, line_power(false)).await?;
+        mock.upower_device(AC, line_power(false)).await?;
+        mock.upower_device(BATTERY, battery(5, 80.0)).await?;
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(false)).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+
+        // Neither the root's battery mode nor charging progress defines line power.
+        mock.change(
+            UPOWER_PATH,
+            UPOWER,
+            Properties::from([("OnBattery".into(), true.into())]),
+        )
+        .await?;
+        mock.properties_changed(USB_C, BATTERY_INTERFACE, Properties::new(), &["Online"])
+            .await?;
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(false)).await?;
+        let read = mock.upower_properties(USB_C).await?;
+        mock.system
+            .conn
+            .reply_error(&read.header(), "org.freedesktop.DBus.Error.NoReply", &())
+            .await?;
+        mock.upower_device(BATTERY, battery(5, 80.0)).await?;
+
+        // A battery notice fences unwanted notifications from startup, swapping,
+        // and the failed read, and shows that battery monitoring still works.
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 15.0))
+            .await?;
+        mock.notification("Battery low", "Laptop battery: 15.0%", 1)
+            .await?;
+
+        mock.change(USB_C, BATTERY_INTERFACE, online(false)).await?;
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(false)).await?;
+        mock.upower_device(USB_C, line_power(false)).await?;
+        mock.upower_device(BATTERY, battery(2, 15.0)).await?;
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(false)).await?;
+        mock.upower_device(USB_C, line_power(false)).await?;
+        mock.upower_device(BATTERY, battery(2, 15.0)).await?;
+        let display = mock.upower_properties(DISPLAY_DEVICE).await?;
+        // A battery update queued during the power check must still be delivered.
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 5.0))
+            .await?;
+        mock.system
+            .conn
+            .reply(&display.header(), &battery(2, 14.5))
+            .await?;
+        mock.notification("External power disconnected", "Battery: 14.5%", 1)
+            .await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await?;
+
+        mock.change(USB_C, BATTERY_INTERFACE, online(false)).await?;
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(false)).await?;
+        mock.upower_device(USB_C, line_power(false)).await?;
+        mock.upower_device(BATTERY, battery(2, 15.0)).await?;
+
+        // A stale signal payload must not override a fresh property read.
+        mock.change(AC, BATTERY_INTERFACE, online(false)).await?;
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(DISPLAY_DEVICE, battery(5, 14.0)).await?;
+        mock.notification("External power connected", "Battery: 14.0%", 1)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_rebaselines_external_power_after_restart_without_a_battery() -> Result<()> {
+    upower_owner_change(false).await
+}
+
+#[tokio::test]
+async fn upower_rebaselines_even_if_the_same_peer_reacquires_the_name() -> Result<()> {
+    upower_owner_change(true).await
+}
+
+async fn upower_owner_change(reuse_peer: bool) -> Result<()> {
+    run("power", UPOWER, async move |mock| {
+        mock.upower_paths(&[AC]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+
+        // The retiring owner can still answer unique-name calls. Complete a
+        // candidate edge's display read only after the well-known name moves.
+        mock.change(AC, BATTERY_INTERFACE, online(false)).await?;
+        for _ in 0..2 {
+            mock.upower_paths(&[AC]).await?;
+            mock.upower_device(AC, line_power(false)).await?;
+        }
+        let display = mock.upower_properties(DISPLAY_DEVICE).await?;
+        let replacement = if reuse_peer {
+            None
+        } else {
+            Some(Peer::connect(&mock.system_address).await?)
+        };
+        mock.system.conn.release_name(UPOWER).await?;
+        replacement
+            .as_ref()
+            .unwrap_or(&mock.system)
+            .conn
+            .request_name(UPOWER)
+            .await?;
+        mock.system
+            .conn
+            .reply(&display.header(), &Properties::new())
+            .await?;
+        if let Some(replacement) = replacement {
+            mock.system = replacement;
+        }
+        mock.upower_paths(&[]).await?;
+        mock.upower_paths(&[]).await?;
+
+        mock.upower_topology_changed("DeviceAdded", USB_C).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+        mock.upower_paths(&[USB_C]).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+        let display = mock.upower_properties(DISPLAY_DEVICE).await?;
+        mock.system
+            .conn
+            .reply_error(
+                &display.header(),
+                "org.freedesktop.DBus.Error.UnknownObject",
+                &(),
+            )
+            .await?;
+        mock.notification("External power connected", "", 1).await?;
+
+        mock.upower_topology_changed("DeviceRemoved", USB_C).await?;
+        mock.upower_paths(&[]).await?;
+        mock.upower_paths(&[]).await?;
+        mock.upower_device(DISPLAY_DEVICE, Properties::new())
+            .await?;
+        mock.notification("External power disconnected", "", 1)
+            .await
     })
     .await
 }

@@ -129,6 +129,7 @@ pub async fn run(tx: Tx) -> Result<()> {
                 continue;
             }
             Update::Signal(message) => model.on_signal(&Reader::new(&service), &message).await?,
+            Update::Recheck => continue,
         };
         for event in events {
             if tx.send(event).await.is_err() {

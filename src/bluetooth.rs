@@ -472,6 +472,7 @@ pub async fn run(tx: Tx) -> Result<()> {
                     }
                 }
             }
+            Update::Recheck => {}
         }
         initial = false;
     }

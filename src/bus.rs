@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 Kirill Belousov
 
-use std::{io::ErrorKind, time::Duration};
+use std::{collections::VecDeque, io::ErrorKind, num::NonZeroU32, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::TryStreamExt;
+use tokio::time::Instant;
 use zbus::{
-    Connection, DBusError, MatchRule, Message, MessageStream, connection::Builder, message::Type,
+    Connection, DBusError, MatchRule, Message, MessageStream,
+    connection::Builder,
+    message::{Header, Type},
 };
 
 const DBUS: &str = "org.freedesktop.DBus";
@@ -65,6 +68,7 @@ pub enum Update {
     Online,
     Offline,
     Signal(Message),
+    Recheck,
 }
 
 pub struct Service {
@@ -73,6 +77,8 @@ pub struct Service {
     name: &'static str,
     owner: Option<String>,
     pending: Option<Update>,
+    queued: VecDeque<Message>,
+    recheck: Option<(NonZeroU32, Instant)>,
 }
 
 impl Service {
@@ -146,6 +152,8 @@ impl Service {
             name,
             owner,
             pending,
+            queued: VecDeque::new(),
+            recheck: None,
         })
     }
 
@@ -154,7 +162,20 @@ impl Service {
             return Ok(update);
         }
         loop {
-            let message = next_message(&mut self.stream).await?;
+            let message = match self.queued.pop_front() {
+                Some(message) => message,
+                None => next_message(&mut self.stream).await?,
+            };
+            if self
+                .recheck
+                .is_some_and(|(serial, _)| daemon_reply(&message, serial))
+            {
+                self.recheck = None;
+                if self.owner_reply(&message)? {
+                    return Ok(Update::Recheck);
+                }
+                continue;
+            }
             if message.message_type() != Type::Signal {
                 continue;
             }
@@ -162,24 +183,12 @@ impl Service {
             let Some(sender) = header.sender().map(|sender| sender.as_str()) else {
                 continue;
             };
-            if sender == DBUS
-                && header.path().is_some_and(|path| path.as_str() == DBUS_PATH)
-                && header
-                    .interface()
-                    .is_some_and(|interface| interface.as_str() == DBUS)
-                && header
-                    .member()
-                    .is_some_and(|member| member.as_str() == OWNER_CHANGED)
-            {
-                let body = message.body();
-                let (name, old, new): (&str, &str, &str) = body.deserialize()?;
-                if name != self.name || old == new {
-                    continue;
-                }
+            if let Some((old, new)) = owner_change(&message, &header, self.name)? {
                 if old != self.owner() {
                     bail!("inconsistent D-Bus owner change for {}", self.name);
                 }
-                self.owner = (!new.is_empty()).then(|| new.to_owned());
+                self.owner = (!new.is_empty()).then_some(new);
+                self.recheck = None;
                 // A direct handover is a new online generation, not a period offline.
                 return Ok(if self.owner.is_some() {
                     Update::Online
@@ -202,6 +211,90 @@ impl Service {
     pub fn owner(&self) -> &str {
         self.owner.as_deref().unwrap_or_default()
     }
+
+    pub(crate) fn recheck_pending(&mut self) -> bool {
+        // Expire on demand so an unanswered broker call cannot block future checks.
+        if self
+            .recheck
+            .is_some_and(|(_, until)| until <= Instant::now())
+        {
+            self.recheck = None;
+        }
+        self.recheck.is_some()
+    }
+
+    /// Validate an observation from the current name lifetime before publishing it.
+    pub(crate) async fn owner_is_current(&mut self) -> Result<bool> {
+        tokio::time::timeout(TIMEOUT, self.check_owner())
+            .await
+            .with_context(|| {
+                format!(
+                    "checking the current D-Bus owner of {} timed out",
+                    self.name
+                )
+            })?
+    }
+
+    async fn check_owner(&mut self) -> Result<bool> {
+        if self.recheck_pending() {
+            return Ok(false);
+        }
+        for message in &self.queued {
+            if owner_change(message, &message.header(), self.name)?.is_some() {
+                return Ok(false);
+            }
+        }
+        // Query on the listener, where even a release and reacquisition by the
+        // same peer is ordered before the broker's reply. Replay queued signals
+        // in order. If the queue fills, `next` will resample at the reply instead.
+        let listen = Connection::from(&self.stream);
+        let serial = send_daemon_call(&listen, "GetNameOwner", self.name).await?;
+        self.recheck = Some((serial, Instant::now() + TIMEOUT));
+        while self.queued.len() < self.stream.max_queued() {
+            let message = next_message(&mut self.stream).await?;
+            if daemon_reply(&message, serial) {
+                self.recheck = None;
+                return self.owner_reply(&message);
+            }
+            if message.message_type() == Type::Signal {
+                let change = owner_change(&message, &message.header(), self.name);
+                self.queued.push_back(message);
+                if change?.is_some() {
+                    self.recheck = None;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn owner_reply(&self, message: &Message) -> Result<bool> {
+        match message.message_type() {
+            Type::MethodReturn => Ok(message.body().deserialize::<&str>()? == self.owner()),
+            _ => bail!("checking the current D-Bus owner of {} failed", self.name),
+        }
+    }
+}
+
+fn owner_change(
+    message: &Message,
+    header: &Header<'_>,
+    name: &str,
+) -> Result<Option<(String, String)>> {
+    if header.sender().is_none_or(|sender| sender.as_str() != DBUS)
+        || header.path().is_none_or(|path| path.as_str() != DBUS_PATH)
+        || header
+            .interface()
+            .is_none_or(|interface| interface.as_str() != DBUS)
+        || header
+            .member()
+            .is_none_or(|member| member.as_str() != OWNER_CHANGED)
+    {
+        return Ok(None);
+    }
+    let body = message.body();
+    let (changed, old, new): (&str, &str, &str) = body.deserialize()?;
+    Ok((changed == name && old != new).then(|| (old.to_owned(), new.to_owned())))
 }
 
 async fn system_connection() -> Result<Connection> {
@@ -225,24 +318,32 @@ async fn daemon_call(
     method: &str,
     argument: &str,
 ) -> Result<Message> {
+    let serial = send_daemon_call(listen, method, argument).await?;
+    loop {
+        let reply = next_message(stream).await?;
+        if daemon_reply(&reply, serial) {
+            return Ok(reply);
+        }
+    }
+}
+
+async fn send_daemon_call(listen: &Connection, method: &str, argument: &str) -> Result<NonZeroU32> {
     let call = Message::method_call(DBUS_PATH, method)?
         .destination(DBUS)?
         .interface(DBUS)?
         .build(&(argument,))?;
     let serial = call.primary_header().serial_num();
     listen.send(&call).await?;
-    loop {
-        let reply = next_message(stream).await?;
-        let header = reply.header();
-        if matches!(reply.message_type(), Type::MethodReturn | Type::Error)
-            && header.reply_serial() == Some(serial)
-            && header
-                .sender()
-                .is_some_and(|sender| sender.as_str() == DBUS)
-        {
-            return Ok(reply);
-        }
-    }
+    Ok(serial)
+}
+
+fn daemon_reply(reply: &Message, serial: NonZeroU32) -> bool {
+    let header = reply.header();
+    matches!(reply.message_type(), Type::MethodReturn | Type::Error)
+        && header.reply_serial() == Some(serial)
+        && header
+            .sender()
+            .is_some_and(|sender| sender.as_str() == DBUS)
 }
 
 #[cfg(test)]
@@ -386,9 +487,19 @@ pub(crate) mod tests {
                 .connection()
                 .call_method(Some(DBUS), DBUS_PATH, Some(DBUS), "GetId", &())
                 .await?;
+            // An ordered check must not discard the observation permanently when
+            // the replay queue is full. The broker reply schedules a fresh read.
+            assert!(!monitor.owner_is_current().await?);
+            assert!(monitor.recheck_pending());
             for index in 0..burst {
                 assert_signal(monitor.next().await?, &index.to_string());
             }
+            assert!(matches!(monitor.next().await?, Update::Recheck));
+            assert!(!monitor.recheck_pending());
+            // A missing broker reply cannot leave the next observation blocked.
+            monitor.recheck = Some((NonZeroU32::MAX, Instant::now()));
+            assert!(!monitor.recheck_pending());
+            assert!(monitor.owner_is_current().await?);
 
             second.release_name(TEST_NAME).await?;
             assert!(matches!(monitor.next().await?, Update::Offline));

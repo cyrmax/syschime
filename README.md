@@ -3,7 +3,7 @@
 
 # Syschime
 
-Syschime is a small Linux utility that lets you know when you plug in a USB device, connect Bluetooth headphones, lose your network connection or run low on battery.
+Syschime is a small Linux utility that lets you know when you plug in a USB device, connect Bluetooth headphones, lose your network connection, plug in or unplug external power, or run low on battery.
 
 Syschime works with your existing notification daemon, such as swaync, rather than replacing it.
 You can have it run a script for each event instead, or use both.
@@ -48,7 +48,7 @@ These figures cover only Syschime, not the logging script or the notification da
 
 Syschime runs as your user on Wayland or X11, with or without a desktop environment or system tray.
 For desktop notifications, you'll need a notification daemon running in the same session.
-Syschime uses NetworkManager for network events, BlueZ for Bluetooth and UPower for batteries.
+Syschime uses NetworkManager for network events, BlueZ for Bluetooth and UPower for external power and batteries.
 You only need the services for the [sources you want to monitor](#choose-what-to-monitor).
 
 Choose [Arch Linux](#arch-linux) for a package that includes a systemd user service, or [Cargo](#cargo) to install just the binary.
@@ -214,9 +214,17 @@ Some versions also report why a device disconnected.
 Syschime can't see private replies to another program's pairing requests, so it can't report every pairing error.
 It ignores discovery and signal strength changes.
 
-### Batteries (`power`)
+### External power and batteries (`power`)
 
-Syschime reports individual laptop and peripheral batteries that UPower knows about, without adding a separate alert for the combined charge.
+Syschime reports when the first external power supply comes online or the last one goes offline, even if the battery is full or charging is paused.
+Switching between supplies without losing external power does not trigger an alert.
+Startup and reconnecting to UPower do not announce the current power source.
+
+These alerts depend on the line power devices that UPower reports, not on whether the battery is charging.
+For example, plugging in a USB-C adapter that the system does not report as supplying power does not trigger an alert.
+An alert includes the combined system battery percentage when UPower provides it, or no percentage if it is unavailable or the computer has no battery.
+
+Battery threshold alerts still report individual laptop and peripheral batteries that UPower knows about, not the combined charge.
 If your headphones don't show up in `upower -e`, Syschime can't monitor their battery.
 Some devices report only broad levels such as “low” or “full”.
 
@@ -302,6 +310,7 @@ New identifiers can appear in any release, so let your script ignore events it d
 | `hardware` | `joystick_added`, `joystick_removed`, `bluetooth_added`, `bluetooth_removed`, `pci_added`, `pci_removed`, `rfkill_changed` |
 | `network` | `connectivity`, `device.activated`, `device.failed`, `ethernet.carrier_up`, `ethernet.carrier_down`, `wifi.associated`, `wifi.disassociated`, `dhcp.acquired`, `dhcp.changed`, `dhcp.lost`, `ip.assigned`, `ip.lost` |
 | `bluetooth` | `adapter.added`, `adapter.removed`, `adapter.powered_on`, `adapter.powered_off`, `connected`, `disconnected`, `paired`, `unpaired`, `device.removed`, `error` |
+| `power` | `external_connected`, `external_disconnected` |
 | `battery` | `low`, `critical`, `empty`, `full` |
 | `syschime` | `test` |
 
@@ -365,6 +374,8 @@ If another applet also sends notifications, check which program sent each one.
 - Pair, connect and disconnect a Bluetooth device and check the order of the events.
 - Compare battery alerts with `upower --monitor-detail`.
   Test low thresholds by adjusting the configuration, not by draining a battery to zero.
+- With `upower --monitor-detail` running, unplug and reconnect the laptop's power supply and check for one Syschime event in each direction.
+  If a power event is missing, check whether UPower reports a change to `online` on a line power device.
 - Restart Syschime and check for unexpected duplicate alerts.
 - Disable the script and repeat `--test-notification` with desktop notifications enabled.
 
