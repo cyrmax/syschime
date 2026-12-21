@@ -452,20 +452,43 @@ async fn upower_battery_thresholds_use_normal_and_critical_urgency() -> Result<(
 
 #[tokio::test]
 async fn upower_early_critical_survives_a_power_cycle_and_owner_restart() -> Result<()> {
+    upower_early_critical_with_percentage(true).await
+}
+
+#[tokio::test]
+async fn upower_early_critical_tracks_percentage_that_arrives_after_alert() -> Result<()> {
+    upower_early_critical_with_percentage(false).await
+}
+
+async fn upower_early_critical_with_percentage(initial_percentage: bool) -> Result<()> {
     run("power", UPOWER, async |mock| {
         let at_19 = |state, warning: u32| {
             let mut props = battery(state, 19.0);
             props.insert("WarningLevel".into(), warning.into());
             props
         };
+        let initial = |warning| {
+            let mut props = at_19(2, warning);
+            if !initial_percentage {
+                props.remove("Percentage");
+            }
+            props
+        };
         for _ in 0..2 {
             mock.upower_paths(&[AC, BATTERY]).await?;
             mock.upower_device(AC, line_power(false)).await?;
-            mock.upower_device(BATTERY, at_19(2, 1)).await?;
+            mock.upower_device(BATTERY, initial(1)).await?;
         }
-        mock.change(BATTERY, BATTERY_INTERFACE, at_19(2, 4)).await?;
-        mock.notification("Battery critical", "Laptop battery: 19.0%", 2)
-            .await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, initial(4)).await?;
+        let body = if initial_percentage {
+            "Laptop battery: 19.0%"
+        } else {
+            "Laptop battery"
+        };
+        mock.notification("Battery critical", body, 2).await?;
+        if !initial_percentage {
+            mock.change(BATTERY, BATTERY_INTERFACE, at_19(2, 4)).await?;
+        }
 
         mock.change(BATTERY, BATTERY_INTERFACE, at_19(1, 1)).await?;
         mock.change(AC, BATTERY_INTERFACE, online(true)).await?;
@@ -546,9 +569,18 @@ async fn upower_stays_quiet_if_a_supply_swap_straddles_startup() -> Result<()> {
 
 #[tokio::test]
 async fn upower_confirms_offline_before_seeding_after_an_unknown_baseline() -> Result<()> {
+    upower_confirms_offline_after_unknown_baseline(1).await
+}
+
+#[tokio::test]
+async fn upower_unknown_device_type_does_not_seed_offline() -> Result<()> {
+    upower_confirms_offline_after_unknown_baseline(0).await
+}
+
+async fn upower_confirms_offline_after_unknown_baseline(kind: u32) -> Result<()> {
     run("power", UPOWER, async |mock| {
         mock.upower_paths(&[AC, BATTERY]).await?;
-        mock.upower_device(AC, Properties::from([("Type".into(), 1_u32.into())]))
+        mock.upower_device(AC, Properties::from([("Type".into(), kind.into())]))
             .await?;
         mock.upower_device(BATTERY, battery(5, 80.0)).await?;
 
@@ -567,6 +599,47 @@ async fn upower_confirms_offline_before_seeding_after_an_unknown_baseline() -> R
             .await?;
         mock.notification("Battery low", "Laptop battery: 15.0%", 1)
             .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_stays_quiet_if_both_offline_samples_straddle_supply_swaps() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(USB_C, line_power(false)).await?;
+        mock.upower_device(BATTERY, battery(2, 80.0)).await?;
+
+        mock.change(USB_C, BATTERY_INTERFACE, online(false)).await?;
+        for (incoming, outgoing) in [(USB_C, AC), (AC, USB_C)] {
+            mock.upower_paths(&[incoming, outgoing, BATTERY]).await?;
+            mock.upower_device(incoming, line_power(false)).await?;
+            let read = mock.upower_properties(outgoing).await?;
+            // The new supply comes online before the old one goes offline.
+            mock.change(incoming, BATTERY_INTERFACE, online(true))
+                .await?;
+            mock.change(outgoing, BATTERY_INTERFACE, online(false))
+                .await?;
+            mock.system
+                .conn
+                .reply(&read.header(), &line_power(false))
+                .await?;
+            mock.upower_device(BATTERY, battery(2, 80.0)).await?;
+        }
+        let display = mock.upower_properties(DISPLAY_DEVICE).await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 15.0))
+            .await?;
+        mock.system
+            .conn
+            .reply(&display.header(), &battery(2, 15.0))
+            .await?;
+        mock.notification("Battery low", "Laptop battery: 15.0%", 1)
+            .await?;
+
+        // The queued swaps are replayed before one fresh aggregate read.
+        mock.upower_paths(&[AC, USB_C, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await
     })
     .await
 }
@@ -696,8 +769,18 @@ async fn upower_owner_change(reuse_peer: bool) -> Result<()> {
         if let Some(replacement) = replacement {
             mock.system = replacement;
         }
+        // A single online device establishes the new baseline. Unlike an
+        // offline snapshot, it does not need a quiet window across devices.
+        mock.upower_paths(&[USB_C]).await?;
+        mock.upower_device(USB_C, line_power(true)).await?;
+
+        mock.upower_topology_changed("DeviceRemoved", USB_C).await?;
         mock.upower_paths(&[]).await?;
         mock.upower_paths(&[]).await?;
+        mock.upower_device(DISPLAY_DEVICE, Properties::new())
+            .await?;
+        mock.notification("External power disconnected", "", 1)
+            .await?;
 
         mock.upower_topology_changed("DeviceAdded", USB_C).await?;
         mock.upower_device(USB_C, line_power(true)).await?;
@@ -712,15 +795,7 @@ async fn upower_owner_change(reuse_peer: bool) -> Result<()> {
                 &(),
             )
             .await?;
-        mock.notification("External power connected", "", 1).await?;
-
-        mock.upower_topology_changed("DeviceRemoved", USB_C).await?;
-        mock.upower_paths(&[]).await?;
-        mock.upower_paths(&[]).await?;
-        mock.upower_device(DISPLAY_DEVICE, Properties::new())
-            .await?;
-        mock.notification("External power disconnected", "", 1)
-            .await
+        mock.notification("External power connected", "", 1).await
     })
     .await
 }

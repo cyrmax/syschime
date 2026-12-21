@@ -79,6 +79,7 @@ pub struct Service {
     pending: Option<Update>,
     queued: VecDeque<Message>,
     recheck: Option<(NonZeroU32, Instant)>,
+    recheck_after_replay: bool,
 }
 
 impl Service {
@@ -154,6 +155,7 @@ impl Service {
             pending,
             queued: VecDeque::new(),
             recheck: None,
+            recheck_after_replay: false,
         })
     }
 
@@ -164,6 +166,9 @@ impl Service {
         loop {
             let message = match self.queued.pop_front() {
                 Some(message) => message,
+                None if std::mem::take(&mut self.recheck_after_replay) => {
+                    return Ok(Update::Recheck);
+                }
                 None => next_message(&mut self.stream).await?,
             };
             if self
@@ -189,6 +194,7 @@ impl Service {
                 }
                 self.owner = (!new.is_empty()).then_some(new);
                 self.recheck = None;
+                self.recheck_after_replay = false;
                 // A direct handover is a new online generation, not a period offline.
                 return Ok(if self.owner.is_some() {
                     Update::Online
@@ -220,7 +226,23 @@ impl Service {
         {
             self.recheck = None;
         }
-        self.recheck.is_some()
+        self.recheck.is_some() || self.recheck_after_replay
+    }
+
+    /// After an owner barrier, defer an observation until overlapping signals have been replayed.
+    pub(crate) fn defer_recheck_if_queued(
+        &mut self,
+        mut invalidates: impl FnMut(&Message) -> Result<bool>,
+    ) -> Result<bool> {
+        for message in &self.queued {
+            if message.header().sender().map(|sender| sender.as_str()) == self.owner.as_deref()
+                && invalidates(message)?
+            {
+                self.recheck_after_replay = true;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Validate an observation from the current name lifetime before publishing it.

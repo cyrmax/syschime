@@ -65,8 +65,13 @@ struct Latch {
     seen: bool,
     danger: Danger,
     low_latched: bool,
-    early_critical_minimum: Option<f64>,
+    early_critical: Option<EarlyCritical>,
     full: bool,
+}
+
+enum EarlyCritical {
+    AwaitingPercentage,
+    Minimum(f64),
 }
 
 struct Reading {
@@ -138,9 +143,11 @@ impl Latch {
     fn update(&mut self, reading: &Reading, settings: Battery, baseline: bool) -> Option<Notice> {
         let first = !self.seen;
         self.seen |= reading.danger.is_some() || reading.full.is_some();
-        if let (Some(minimum), Some(percent)) = (&mut self.early_critical_minimum, reading.percent)
-        {
-            *minimum = minimum.min(percent);
+        if let (Some(early), Some(percent)) = (&mut self.early_critical, reading.percent) {
+            *early = EarlyCritical::Minimum(match *early {
+                EarlyCritical::AwaitingPercentage => percent,
+                EarlyCritical::Minimum(minimum) => minimum.min(percent),
+            });
         }
         // A critical episode can recover before an earlier low alert rearms.
         if self.low_latched
@@ -159,9 +166,17 @@ impl Latch {
             }
             let worsened = danger > self.danger;
             if danger != self.danger {
-                self.early_critical_minimum = reading.percent.filter(|&percent| {
-                    worsened && danger == Danger::Critical && percent > f64::from(settings.critical)
-                });
+                self.early_critical = match (worsened, danger, reading.percent) {
+                    (true, Danger::Critical, Some(percent))
+                        if percent > f64::from(settings.critical) =>
+                    {
+                        Some(EarlyCritical::Minimum(percent))
+                    }
+                    (true, Danger::Critical, None) if reading.warning == Some(Danger::Critical) => {
+                        Some(EarlyCritical::AwaitingPercentage)
+                    }
+                    _ => None,
+                };
             }
             self.danger = danger;
             let already_low = self.low_latched;
@@ -191,7 +206,7 @@ impl Latch {
 
     fn recovered(&self, reading: &Reading, settings: Battery) -> bool {
         let rearm = self.danger.rearm_at(settings);
-        if let Some(minimum) = self.early_critical_minimum {
+        if let Some(EarlyCritical::Minimum(minimum)) = self.early_critical {
             // Connecting external power can clear a warning without restoring charge.
             return matches!(reading.warning, Some(Danger::Normal | Danger::Low))
                 && reading
@@ -269,6 +284,10 @@ fn uint(properties: &Properties, key: &str) -> Option<u32> {
     u32::try_from(properties.get(key)?).ok()
 }
 
+fn device_kind(properties: &Properties) -> Option<u32> {
+    uint(properties, "Type").filter(|&kind| kind != 0)
+}
+
 fn text<'a>(properties: &'a Properties, key: &str) -> Option<&'a str> {
     let value = <&str>::try_from(properties.get(key)?).ok()?;
     (!value.trim().is_empty()).then_some(value)
@@ -286,7 +305,7 @@ enum LinePower {
 
 impl LinePower {
     fn from_properties(properties: &Properties) -> Self {
-        match uint(properties, "Type") {
+        match device_kind(properties) {
             Some(LINE_POWER) => match properties.get(ONLINE).and_then(|v| bool::try_from(v).ok()) {
                 Some(true) => Self::Online,
                 Some(false) => Self::Offline,
@@ -326,7 +345,7 @@ struct Monitor {
 }
 
 impl Monitor {
-    async fn baseline(&mut self, service: &Service, settings: Battery) -> Result<Vec<Event>> {
+    async fn baseline(&mut self, service: &mut Service, settings: Battery) -> Result<Vec<Event>> {
         let Some(paths) = device_paths(service).await? else {
             self.needs_baseline = true;
             return Ok(Vec::new());
@@ -347,6 +366,7 @@ impl Monitor {
                 }
             }
         }
+        let events = self.install_baseline(snapshot, settings);
         if self.external == LinePower::Unknown {
             // A torn offline baseline would otherwise make the next online read
             // look like a connection even when one supply was online throughout.
@@ -355,8 +375,13 @@ impl Monitor {
             } else {
                 external
             };
+            if self.external == LinePower::Offline
+                && !self.validate_external(service, self.external).await
+            {
+                self.external = LinePower::Unknown;
+            }
         }
-        Ok(self.install_baseline(snapshot, settings))
+        Ok(events)
     }
 
     fn install_baseline(
@@ -402,11 +427,69 @@ impl Monitor {
     fn device_type(&self, path: &ObjectPath<'_>) -> Option<u32> {
         self.devices
             .get(path)
-            .and_then(|entry| uint(&entry.properties, "Type"))
+            .and_then(|entry| device_kind(&entry.properties))
     }
 
     fn may_supply_power(&self, path: &ObjectPath<'_>) -> bool {
         self.device_type(path).is_none_or(|kind| kind == LINE_POWER)
+    }
+
+    fn line_power_properties_changed(
+        &self,
+        path: &ObjectPath<'_>,
+        changed: &Properties,
+        invalidated: &[String],
+    ) -> bool {
+        let may_supply = self.may_supply_power(path);
+        invalidated.iter().any(|key| key == "Type")
+            || (changed.contains_key("Type")
+                && (may_supply || device_kind(changed).is_none_or(|kind| kind == LINE_POWER)))
+            || (may_supply
+                && (changed.contains_key(ONLINE) || invalidated.iter().any(|key| key == ONLINE)))
+    }
+
+    fn invalidates_offline_sample(&self, message: &Message) -> Result<bool> {
+        let header = message.header();
+        let Some(path) = header.path() else {
+            return Ok(false);
+        };
+        let interface = header.interface().map(|name| name.as_str());
+        let member = header.member().map(|name| name.as_str());
+        match (interface, member) {
+            (Some(UPOWER), Some("DeviceAdded" | "DeviceRemoved")) if path.as_str() == ROOT => {
+                Ok(message.body().deserialize::<OwnedObjectPath>()?.as_str() != DISPLAY_DEVICE)
+            }
+            (Some(PROPERTIES), Some("PropertiesChanged"))
+                if !matches!(path.as_str(), ROOT | DISPLAY_DEVICE) =>
+            {
+                let (interface, changed, invalidated): (String, Properties, Vec<String>) =
+                    message.body().deserialize()?;
+                Ok(interface == DEVICE
+                    && self.line_power_properties_changed(path, &changed, &invalidated))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn validate_external(&mut self, service: &mut Service, current: LinePower) -> bool {
+        let valid: Result<bool> = async {
+            if !service.owner_is_current().await? {
+                return Ok(false);
+            }
+            // Offline requires a coherent view across devices. A single online
+            // supply, in contrast, is conclusive at the time it was observed.
+            Ok(current != LinePower::Offline
+                || !service
+                    .defer_recheck_if_queued(|message| self.invalidates_offline_sample(message))?)
+        }
+        .await;
+        match valid {
+            Ok(valid) => valid,
+            Err(error) => {
+                warn_once(&mut self.warned_external, error);
+                false
+            }
+        }
     }
 
     async fn read_external(&mut self, service: &Service, confirm_offline: bool) -> LinePower {
@@ -444,7 +527,12 @@ impl Monitor {
             .await;
         let mut next = self.external;
         if !next.observe(current) {
-            self.external = next;
+            if next != LinePower::Offline
+                || next == self.external
+                || self.validate_external(service, current).await
+            {
+                self.external = next;
+            }
             return None;
         }
         let percent =
@@ -464,16 +552,11 @@ impl Monitor {
                     None
                 }
             };
-        match service.owner_is_current().await {
-            Ok(true) => {
-                self.external = next;
-                current.event(percent)
-            }
-            Ok(false) => None,
-            Err(error) => {
-                warn_once(&mut self.warned_external, error);
-                None
-            }
+        if self.validate_external(service, current).await {
+            self.external = next;
+            current.event(percent)
+        } else {
+            None
         }
     }
 
@@ -524,10 +607,8 @@ impl Monitor {
                 if interface != DEVICE {
                     return Ok(Vec::new());
                 }
-                let has = |key| changed.contains_key(key) || invalidated.iter().any(|k| k == key);
-                let check_external = ((has(ONLINE) || has("Type")) && self.may_supply_power(path))
-                    || uint(&changed, "Type") == Some(LINE_POWER)
-                    || invalidated.iter().any(|key| key == "Type");
+                let check_external =
+                    self.line_power_properties_changed(path, &changed, &invalidated);
                 changed.retain(|key, _| KEYS.contains(&key.as_str()));
                 let invalidated = invalidated.iter().any(|key| KEYS.contains(&key.as_str()));
                 let events = if changed.is_empty() && !invalidated {
@@ -703,7 +784,7 @@ pub async fn run(tx: Tx, settings: Battery) -> Result<()> {
             Update::Offline => Vec::new(),
             Update::Online => {
                 monitor.external = LinePower::Unknown;
-                monitor.baseline(&service, settings).await?
+                monitor.baseline(&mut service, settings).await?
             }
             Update::Signal(message) => monitor.signal(&mut service, message, settings).await?,
             Update::Recheck => monitor
