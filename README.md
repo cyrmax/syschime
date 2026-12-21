@@ -231,11 +231,16 @@ Some devices report only broad levels such as “low” or “full”.
 Under `[battery]`, use whole percentages from 0 to 100.
 Set `critical` below `low` and `low` below `full`.
 
-Syschime also uses UPower warnings and explicit empty or full readings.
+When a battery reports a usable percentage, Syschime uses `low` for low battery alerts.
+UPower's `Critical` and `Action` warnings can still trigger a critical alert above `critical`, for example when little battery time remains.
+Without a usable percentage, Syschime uses UPower's broad battery levels and warnings instead.
+Syschime also recognizes explicit empty or full readings.
 A critical or empty battery can trigger a warning as soon as Syschime starts.
 
-When precise readings are available, the charge has to move two percentage points back from a threshold before the same alert can repeat.
-For example, with `low = 15`, a battery bouncing between 15% and 16% won't keep triggering low battery alerts.
+When precise readings are available, the charge has to move two percentage points back from a threshold before the same threshold alert can repeat.
+For example, with `low = 15`, the charge must recover to 17% before falling back to 15% triggers another low alert.
+If UPower triggers a critical alert early, its warning must clear and the charge must rise two percentage points from the lowest reading since the alert, to at least two points above `critical`, before another critical alert can occur.
+Plugging in and unplugging external power without that recovery does not repeat the alert.
 
 ## Run a script
 

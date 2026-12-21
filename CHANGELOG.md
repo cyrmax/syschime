@@ -8,6 +8,7 @@
 This is the first version of Syschime for testing on Linux desktops and laptops.
 
 - Monitor hardware and storage with udev, networking with NetworkManager, Bluetooth with BlueZ and battery levels with UPower.
+- Use the configured low battery threshold when a usable percentage is available, while still reporting critical UPower warnings.
 - Report external power connections and disconnections with the system battery percentage when available.
 - Send desktop notifications, run a user-selected executable, or use both outputs.
 - Check your TOML configuration with `syschime --check-config` before starting any monitors.

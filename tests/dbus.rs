@@ -425,6 +425,10 @@ async fn upower_battery_thresholds_use_normal_and_critical_urgency() -> Result<(
             mock.upower_paths(&[BATTERY]).await?;
             mock.upower_device(BATTERY, battery(2, 50.0)).await?;
         }
+        let mut early = battery(2, 19.0);
+        early.insert("WarningLevel".into(), 3_u32.into());
+        mock.change(BATTERY, BATTERY_INTERFACE, early).await?;
+
         // Test the configured boundaries, which must be inclusive.
         for (percentage, title, body, urgency) in [
             (15.0, "Battery low", "Laptop battery: 15.0%", 1),
@@ -433,12 +437,63 @@ async fn upower_battery_thresholds_use_normal_and_critical_urgency() -> Result<(
             mock.change(
                 BATTERY,
                 BATTERY_INTERFACE,
-                HashMap::from([("Percentage".into(), OwnedValue::from(percentage))]),
+                Properties::from([
+                    ("Percentage".into(), OwnedValue::from(percentage)),
+                    ("WarningLevel".into(), 1_u32.into()),
+                ]),
             )
             .await?;
             mock.notification(title, body, urgency).await?;
         }
         Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_early_critical_survives_a_power_cycle_and_owner_restart() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        let at_19 = |state, warning: u32| {
+            let mut props = battery(state, 19.0);
+            props.insert("WarningLevel".into(), warning.into());
+            props
+        };
+        for _ in 0..2 {
+            mock.upower_paths(&[AC, BATTERY]).await?;
+            mock.upower_device(AC, line_power(false)).await?;
+            mock.upower_device(BATTERY, at_19(2, 1)).await?;
+        }
+        mock.change(BATTERY, BATTERY_INTERFACE, at_19(2, 4)).await?;
+        mock.notification("Battery critical", "Laptop battery: 19.0%", 2)
+            .await?;
+
+        mock.change(BATTERY, BATTERY_INTERFACE, at_19(1, 1)).await?;
+        mock.change(AC, BATTERY_INTERFACE, online(true)).await?;
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(DISPLAY_DEVICE, at_19(1, 1)).await?;
+        mock.notification("External power connected", "Battery: 19.0%", 1)
+            .await?;
+
+        mock.replace_service(UPOWER).await?;
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(BATTERY, at_19(1, 1)).await?;
+
+        mock.change(AC, BATTERY_INTERFACE, online(false)).await?;
+        for _ in 0..2 {
+            mock.upower_paths(&[AC, BATTERY]).await?;
+            mock.upower_device(AC, line_power(false)).await?;
+            mock.upower_device(BATTERY, at_19(2, 5)).await?;
+        }
+        mock.upower_device(DISPLAY_DEVICE, at_19(2, 5)).await?;
+        mock.notification("External power disconnected", "Battery: 19.0%", 1)
+            .await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, at_19(2, 5)).await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(3, 0.0))
+            .await?;
+        mock.notification("Battery empty", "Laptop battery: 0.0%", 2)
+            .await
     })
     .await
 }

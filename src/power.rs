@@ -48,16 +48,31 @@ enum Danger {
     Empty,
 }
 
+impl Danger {
+    fn rearm_at(self, settings: Battery) -> f64 {
+        match self {
+            Self::Empty => HYSTERESIS,
+            Self::Critical => f64::from(settings.critical) + HYSTERESIS,
+            Self::Low => f64::from(settings.low) + HYSTERESIS,
+            Self::Normal => 0.0,
+        }
+        .min(100.0)
+    }
+}
+
 #[derive(Default)]
 struct Latch {
     seen: bool,
     danger: Danger,
+    low_latched: bool,
+    early_critical_minimum: Option<f64>,
     full: bool,
 }
 
 struct Reading {
     percent: Option<f64>,
     danger: Option<Danger>,
+    warning: Option<Danger>,
     full: Option<bool>,
 }
 
@@ -94,11 +109,13 @@ impl Reading {
                 _ => Danger::Normal,
             }),
         };
+        let warning_override =
+            warning.filter(|&level| percent.is_none() || level == Danger::Critical);
         let danger = if state == Some(3) {
             Some(Danger::Empty)
         } else {
             measured
-                .max(warning)
+                .max(warning_override)
                 .or((state == Some(4)).then_some(Danger::Normal))
         };
         let full = match (danger, level, state, percent) {
@@ -111,6 +128,7 @@ impl Reading {
         Some(Self {
             percent,
             danger,
+            warning,
             full,
         })
     }
@@ -120,26 +138,38 @@ impl Latch {
     fn update(&mut self, reading: &Reading, settings: Battery, baseline: bool) -> Option<Notice> {
         let first = !self.seen;
         self.seen |= reading.danger.is_some() || reading.full.is_some();
+        if let (Some(minimum), Some(percent)) = (&mut self.early_critical_minimum, reading.percent)
+        {
+            *minimum = minimum.min(percent);
+        }
+        // A critical episode can recover before an earlier low alert rearms.
+        if self.low_latched
+            && match (reading.danger, reading.percent) {
+                (Some(Danger::Empty), _) => false,
+                (_, Some(percent)) => percent >= Danger::Low.rearm_at(settings),
+                (Some(Danger::Normal), None) => true,
+                _ => false,
+            }
+        {
+            self.low_latched = false;
+        }
         let danger_notice = reading.danger.and_then(|danger| {
-            let rearm = match self.danger {
-                Danger::Empty => HYSTERESIS,
-                Danger::Critical => f64::from(settings.critical) + HYSTERESIS,
-                Danger::Low => f64::from(settings.low) + HYSTERESIS,
-                Danger::Normal => 0.0,
-            };
-            if danger < self.danger
-                && reading
-                    .percent
-                    .is_some_and(|value| value < rearm.min(100.0))
-            {
+            if danger < self.danger && !self.recovered(reading, settings) {
                 return None;
             }
             let worsened = danger > self.danger;
+            if danger != self.danger {
+                self.early_critical_minimum = reading.percent.filter(|&percent| {
+                    worsened && danger == Danger::Critical && percent > f64::from(settings.critical)
+                });
+            }
             self.danger = danger;
+            let already_low = self.low_latched;
+            self.low_latched |= danger == Danger::Low;
             match (worsened, danger) {
                 (true, Danger::Empty) => Some(Notice::Empty),
                 (true, Danger::Critical) => Some(Notice::Critical),
-                (true, Danger::Low) if !first || !baseline => Some(Notice::Low),
+                (true, Danger::Low) if !already_low && (!first || !baseline) => Some(Notice::Low),
                 _ => None,
             }
         });
@@ -157,6 +187,18 @@ impl Latch {
             self.full = false;
         }
         danger_notice.or(full_notice)
+    }
+
+    fn recovered(&self, reading: &Reading, settings: Battery) -> bool {
+        let rearm = self.danger.rearm_at(settings);
+        if let Some(minimum) = self.early_critical_minimum {
+            // Connecting external power can clear a warning without restoring charge.
+            return matches!(reading.warning, Some(Danger::Normal | Danger::Low))
+                && reading
+                    .percent
+                    .is_some_and(|value| value >= rearm.max(minimum + HYSTERESIS));
+        }
+        reading.percent.is_none_or(|value| value >= rearm)
     }
 }
 
@@ -825,6 +867,66 @@ mod tests {
     }
 
     #[test]
+    fn early_system_critical_requires_confirmed_clear_and_charge_recovery() {
+        let settings = Battery::default();
+        let mut latch = Latch::default();
+        for (percent, warning, expected) in [
+            (Some(19.0), 4_u32, Some(Notice::Critical)),
+            (Some(18.0), 4, None),
+            (None, 1, None),
+            (Some(20.0), 0, None),
+            (Some(20.0), 5, None),
+            (Some(19.9), 1, None),
+            (Some(19.9), 4, None),
+            (Some(20.0), 4, None),
+            (Some(20.0), 1, None),
+            (Some(20.0), 5, Some(Notice::Critical)),
+            (Some(3.0), 1, None),
+            (Some(6.0), 1, None),
+            (Some(6.0), 4, None),
+            (Some(7.0), 3, None),
+            (Some(5.0), 1, Some(Notice::Critical)),
+        ] {
+            let mut props = properties(2, 2, percent.unwrap_or_default());
+            if percent.is_none() {
+                props.remove("Percentage");
+            }
+            props.insert("WarningLevel".into(), warning.into());
+            let reading = Reading::from_properties(&props, settings).unwrap();
+            assert_eq!(
+                latch.update(&reading, settings, false),
+                expected,
+                "at {percent:?} with WarningLevel {warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn early_critical_rearms_without_rearming_low_before_its_threshold() {
+        let settings = Battery::default();
+        let mut latch = Latch::default();
+        for (percent, warning, expected) in [
+            (15.0, 3_u32, Some(Notice::Low)),
+            (14.0, 4, Some(Notice::Critical)),
+            (16.0, 3, None),
+            (14.0, 4, Some(Notice::Critical)),
+            (16.0, 3, None),
+            (15.0, 3, None),
+            (17.0, 1, None),
+            (15.0, 1, Some(Notice::Low)),
+        ] {
+            let mut props = properties(2, 2, percent);
+            props.insert("WarningLevel".into(), warning.into());
+            let reading = Reading::from_properties(&props, settings).unwrap();
+            assert_eq!(
+                latch.update(&reading, settings, false),
+                expected,
+                "at {percent} with WarningLevel {warning}"
+            );
+        }
+    }
+
+    #[test]
     fn full_boundary_and_hysteresis_work_with_no_charging_status_requirement() {
         let mut latch = Latch::default();
         for (percent, expected) in [
@@ -852,14 +954,37 @@ mod tests {
             latch.update(&reading, SETTINGS, false)
         };
         assert_eq!(evaluate(&mut latch, &props), None);
+        props.insert("Percentage".into(), 60.0.into());
         props.insert("BatteryLevel".into(), 6_u32.into());
         assert_eq!(evaluate(&mut latch, &props), None);
         props.insert("BatteryLevel".into(), 3_u32.into());
+        assert_eq!(
+            Reading::from_properties(&props, SETTINGS).unwrap().percent,
+            None
+        );
         assert_eq!(evaluate(&mut latch, &props), Some(Notice::Low));
         props.insert("WarningLevel".into(), 4_u32.into());
         assert_eq!(evaluate(&mut latch, &props), Some(Notice::Critical));
         props.insert("State".into(), 3_u32.into());
         assert_eq!(evaluate(&mut latch, &props), Some(Notice::Empty));
+    }
+
+    #[test]
+    fn system_low_is_a_fallback_when_percentage_is_unavailable() {
+        for percent in [None, Some(f64::NAN), Some(0.0)] {
+            let mut props = properties(2, 0, percent.unwrap_or_default());
+            if percent.is_none() {
+                props.remove("Percentage");
+            }
+            props.insert("WarningLevel".into(), 3_u32.into());
+            let reading = Reading::from_properties(&props, SETTINGS).unwrap();
+            assert_eq!(reading.percent, None);
+            assert_eq!(
+                Latch::default().update(&reading, SETTINGS, false),
+                Some(Notice::Low),
+                "at {percent:?}"
+            );
+        }
     }
 
     #[test]
