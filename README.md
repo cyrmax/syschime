@@ -33,6 +33,17 @@ I wanted to keep memory use low and save battery power, so Syschime listens for 
 
 And yes, it's written in Rust.
 
+## Resource usage
+
+I started Syschime 0.1.0 on my laptop, waited 15 seconds and measured resource use for six minutes.
+I sampled its resident memory (RSS) every two seconds and saw a maximum of 7.03 MiB.
+
+I spent the middle two minutes plugging in and unplugging USB devices, including a flash drive, a headset receiver and an LTE modem.
+My logging script recorded 25 events over the whole run.
+
+Syschime used about 30 ms of CPU time while I was swapping devices, compared with 2.1 ms in the two minutes before and 1.6 ms in the two minutes after.
+These figures cover only Syschime, not the logging script or the notification daemon.
+
 ## Install
 
 Syschime runs as your user on Wayland or X11, with or without a desktop environment or system tray.
