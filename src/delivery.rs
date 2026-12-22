@@ -22,40 +22,58 @@ pub struct Deliverer {
     session: Option<zbus::Connection>,
 }
 
+#[derive(Default)]
+pub struct Outcomes {
+    pub desktop: Option<Result<()>>,
+    pub script: Option<Result<()>>,
+}
+
+impl Outcomes {
+    pub fn into_result(self) -> Result<()> {
+        match (
+            self.desktop.and_then(Result::err),
+            self.script.and_then(Result::err),
+        ) {
+            (None, None) => Ok(()),
+            (Some(error), None) | (None, Some(error)) => Err(error),
+            (Some(desktop), Some(script)) => bail!("{desktop:#}; {script:#}"),
+        }
+    }
+}
+
 impl Deliverer {
-    pub async fn deliver(&mut self, settings: &Delivery, event: &Event) -> Result<()> {
+    pub async fn deliver(&mut self, settings: &Delivery, event: &Event) -> Outcomes {
+        let show_desktop = settings.desktop_for(event.kind);
+        let script_path = settings.script_for(event.kind);
+        if !show_desktop && script_path.is_none() {
+            return Outcomes::default();
+        }
         let limit = Duration::from_secs(u64::from(settings.timeout_seconds));
         let desktop = async {
-            if settings.desktop {
-                let result = timeout(limit, notify(&mut self.session, event))
-                    .await
-                    .with_context(|| format!("timed out after {} seconds", limit.as_secs()))
-                    .and_then(|result| result);
-                if result.is_err() {
-                    self.session = None;
-                }
-                result?;
+            if !show_desktop {
+                return None;
             }
-            Ok::<(), anyhow::Error>(())
+            let result = timeout(limit, notify(&mut self.session, event))
+                .await
+                .with_context(|| format!("timed out after {} seconds", limit.as_secs()))
+                .and_then(|result| result);
+            if result.is_err() {
+                self.session = None;
+            }
+            Some(result.context("desktop notification"))
         };
         let script = async {
-            if let Some(path) = settings.script() {
+            let path = script_path?;
+            Some(
                 run_script(path, event, limit)
                     .await
-                    .with_context(|| format!("{}", path.display()))?;
-            }
-            Ok::<(), anyhow::Error>(())
+                    .with_context(|| format!("{}", path.display()))
+                    .context("script hook"),
+            )
         };
 
         let (desktop, script) = tokio::join!(desktop, script);
-        match (desktop, script) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) => Err(error.context("desktop notification")),
-            (Ok(()), Err(error)) => Err(error.context("script hook")),
-            (Err(desktop), Err(script)) => {
-                bail!("desktop notification: {desktop:#}; script hook: {script:#}")
-            }
-        }
+        Outcomes { desktop, script }
     }
 }
 
@@ -154,7 +172,7 @@ async fn run_script(path: &Path, event: &Event, limit: Duration) -> Result<()> {
 fn hook_arguments(event: &Event) -> [Cow<'_, str>; 4] {
     let urgency = if event.urgent { "critical" } else { "normal" };
     [
-        without_controls(event.kind),
+        Cow::Borrowed(event.kind.id()),
         without_controls(&event.title),
         without_controls(&event.body),
         Cow::Borrowed(urgency),
@@ -189,6 +207,8 @@ mod tests {
     async fn critical_hook_receives_sanitized_text_as_separate_arguments() {
         use std::{fs, os::unix::fs::symlink};
 
+        use crate::event::EventKind;
+
         let dir = tempfile::tempdir().unwrap();
         let hook = dir.path().join("critical hook");
         // Avoid ETXTBSY if a parallel fork inherits a writable hook descriptor.
@@ -196,7 +216,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/capture-hook-arguments.sh");
         symlink(fixture, &hook).unwrap();
         let event = Event::new(
-            "test.critical",
+            EventKind::BatteryCritical,
             "title with spaces\0",
             "<b>& $(false)\nΔ\u{1b}",
         )
@@ -206,7 +226,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             fs::read(dir.path().join("critical hook.out")).unwrap(),
-            "test.critical\0title with spaces \0<b>& $(false) Δ \0critical\0".as_bytes()
+            "battery.critical\0title with spaces \0<b>& $(false) Δ \0critical\0".as_bytes()
         );
     }
 }

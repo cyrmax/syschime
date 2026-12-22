@@ -18,7 +18,7 @@ use zbus::{
 
 use crate::{
     bus::{Service, Update, transient, verify_sender},
-    event::{Event, Tx},
+    event::{Event, EventKind, Tx},
 };
 
 const NAME: &str = "org.freedesktop.NetworkManager";
@@ -258,7 +258,7 @@ impl Model {
             _ => return None,
         };
         replace_known(&mut self.connectivity, value)
-            .then(|| Event::new("network.connectivity", "Network connectivity", body))
+            .then(|| Event::new(EventKind::NetworkConnectivity, "Network connectivity", body))
     }
 
     async fn on_signal(&mut self, reader: &Reader<'_>, message: &Message) -> Result<Vec<Event>> {
@@ -471,13 +471,13 @@ impl Device {
         self.state = Some(new);
         match new {
             100 => Some(Event::new(
-                "network.device.activated",
+                EventKind::NetworkDeviceActivated,
                 "Network connection activated",
                 &self.name,
             )),
             120 => Some(
                 Event::new(
-                    "network.device.failed",
+                    EventKind::NetworkDeviceFailed,
                     "Network connection failed",
                     format!("{} (NetworkManager reason {reason})", self.name),
                 )
@@ -515,10 +515,10 @@ impl Device {
                         if let Some(bssid) = bssid.filter(|address| !address.is_empty()) {
                             body.push_str(&format!(" ({bssid})"));
                         }
-                        Event::new("network.wifi.associated", "Wi-Fi associated", body)
+                        Event::new(EventKind::NetworkWifiAssociated, "Wi-Fi associated", body)
                     }
                     Association::Disassociated => Event::new(
-                        "network.wifi.disassociated",
+                        EventKind::NetworkWifiDisassociated,
                         "Wi-Fi disassociated",
                         &self.name,
                     ),
@@ -543,13 +543,13 @@ impl Device {
         replace_known(&mut self.carrier, value).then(|| {
             if value {
                 Event::new(
-                    "network.ethernet.carrier_up",
+                    EventKind::NetworkEthernetCarrierUp,
                     "Ethernet carrier detected",
                     &self.name,
                 )
             } else {
                 Event::new(
-                    "network.ethernet.carrier_down",
+                    EventKind::NetworkEthernetCarrierDown,
                     "Ethernet carrier lost",
                     &self.name,
                 )
@@ -692,10 +692,14 @@ impl Config {
         match (self.value.as_deref(), value.as_ref()) {
             (Some(ConfigValue::Addresses(old)), ConfigValue::Addresses(new)) => {
                 for (addresses, kind, title) in [
-                    (old.difference(new), "network.ip.lost", "IP address lost"),
+                    (
+                        old.difference(new),
+                        EventKind::NetworkIpLost,
+                        "IP address lost",
+                    ),
                     (
                         new.difference(old),
-                        "network.ip.assigned",
+                        EventKind::NetworkIpAssigned,
                         "IP address assigned",
                     ),
                 ] {
@@ -713,9 +717,12 @@ impl Config {
             }
             (Some(ConfigValue::Dhcp(old)), ConfigValue::Dhcp(new)) if old != new => {
                 let (kind, title) = match (old.is_some(), new.is_some()) {
-                    (false, true) => ("network.dhcp.acquired", "DHCP configuration acquired"),
-                    (true, false) => ("network.dhcp.lost", "DHCP configuration lost"),
-                    _ => ("network.dhcp.changed", "DHCP configuration changed"),
+                    (false, true) => (
+                        EventKind::NetworkDhcpAcquired,
+                        "DHCP configuration acquired",
+                    ),
+                    (true, false) => (EventKind::NetworkDhcpLost, "DHCP configuration lost"),
+                    _ => (EventKind::NetworkDhcpChanged, "DHCP configuration changed"),
                 };
                 events.push(Event::new(
                     kind,
@@ -867,12 +874,12 @@ mod tests {
         let mut device = device();
         assert!(device.carrier_changed(false).is_none());
         assert_eq!(
-            device.carrier_changed(true).unwrap().kind,
+            device.carrier_changed(true).unwrap().kind.id(),
             "network.ethernet.carrier_up"
         );
         assert!(device.carrier_changed(true).is_none());
         assert_eq!(
-            device.carrier_changed(false).unwrap().kind,
+            device.carrier_changed(false).unwrap().kind.id(),
             "network.ethernet.carrier_down"
         );
     }
@@ -907,14 +914,14 @@ mod tests {
     fn retains_brief_failures_and_ignores_duplicate_or_stale_states() {
         let mut device = device();
         let failed = device.state_changed(120, 70, 5).unwrap();
-        assert_eq!(failed.kind, "network.device.failed");
+        assert_eq!(failed.kind.id(), "network.device.failed");
         assert!(failed.urgent);
         assert!(device.state_changed(120, 70, 5).is_none());
         assert!(device.state_changed(100, 90, 0).is_none());
         assert!(device.state_changed(30, 120, 0).is_none());
         assert!(device.state_changed(90, 30, 0).is_none());
         let activated = device.state_changed(100, 90, 0).unwrap();
-        assert_eq!(activated.kind, "network.device.activated");
+        assert_eq!(activated.kind.id(), "network.device.activated");
         assert!(!activated.urgent);
     }
 
@@ -923,7 +930,7 @@ mod tests {
         let mut model = Model::default();
         assert!(model.connectivity_changed(4).is_none());
         let captive = model.connectivity_changed(2).unwrap();
-        assert_eq!(captive.kind, "network.connectivity");
+        assert_eq!(captive.kind.id(), "network.connectivity");
         assert_eq!(captive.body, "Captive portal detected");
         assert!(model.connectivity_changed(2).is_none());
         assert!(model.connectivity_changed(99).is_none());
@@ -983,14 +990,14 @@ mod tests {
             );
             let lost = config.set("wlan0", spec, value(&[second]));
             assert_eq!(lost.len(), 1);
-            assert_eq!(lost[0].kind, "network.ip.lost");
+            assert_eq!(lost[0].kind.id(), "network.ip.lost");
             assert_eq!(
                 lost[0].body,
                 format!("wlan0 {}: {first}/{prefix}", spec.version)
             );
             let assigned = config.set("wlan0", spec, value(&[first, second]));
             assert_eq!(assigned.len(), 1);
-            assert_eq!(assigned[0].kind, "network.ip.assigned");
+            assert_eq!(assigned[0].kind.id(), "network.ip.assigned");
             assert_eq!(assigned[0].body, lost[0].body);
         }
     }
@@ -1007,16 +1014,18 @@ mod tests {
         };
         assert!(config.set("eth0", spec, Arc::new(spec.empty())).is_empty());
         assert_eq!(
-            config.set("eth0", spec, lease(100))[0].kind,
+            config.set("eth0", spec, lease(100))[0].kind.id(),
             "network.dhcp.acquired"
         );
         assert!(config.set("eth0", spec, lease(100)).is_empty());
         assert_eq!(
-            config.set("eth0", spec, lease(110))[0].kind,
+            config.set("eth0", spec, lease(110))[0].kind.id(),
             "network.dhcp.changed"
         );
         assert_eq!(
-            config.set("eth0", spec, Arc::new(spec.empty()))[0].kind,
+            config.set("eth0", spec, Arc::new(spec.empty()))[0]
+                .kind
+                .id(),
             "network.dhcp.lost"
         );
         assert!(config.set("eth0", spec, Arc::new(spec.empty())).is_empty());

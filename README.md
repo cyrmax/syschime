@@ -300,8 +300,30 @@ Keep scripts in the foreground.
 If a script exceeds `delivery.timeout_seconds` (1–60 seconds), Syschime terminates it and its descendants in the same process group.
 
 The timeout applies separately to each output, not to how long a notification stays visible.
-Syschime tries both enabled outputs even if one fails.
+Syschime tries both outputs selected for an event even if one fails.
 It doesn't store or replay events.
+
+### Choose which events each output receives
+
+Under `[delivery]`, set `desktop_exclude` to hide specific desktop notifications and `script_exclude` to skip specific calls to your script.
+Both lists are empty by default, so each enabled output receives every event from enabled sources.
+
+For example, set these lists in your existing `[delivery]` section to hide DHCP and IP address details on the desktop while still passing them to your script:
+
+```toml
+desktop_exclude = [
+    'network.dhcp.acquired',
+    'network.dhcp.changed',
+    'network.dhcp.lost',
+    'network.ip.assigned',
+    'network.ip.lost',
+]
+script_exclude = []
+```
+
+Use [exact event identifiers](#event-identifiers), not titles, prefixes or wildcards.
+Unknown or repeated identifiers in a list are configuration errors.
+`syschime.test` cannot be excluded: `--test-notification` always tries every enabled output.
 
 ### Event identifiers
 

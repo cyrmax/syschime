@@ -80,12 +80,19 @@ fn rejects_invalid_arguments_with_exit_two_and_usage_hint() {
 }
 
 #[test]
-fn validates_example_and_immutable_v01_fixture() {
+fn validates_example_and_compatibility_fixtures() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for config in ["config.toml", "tests/compat/0.1.toml"] {
+    for config in ["config.toml", "tests/compat/0.1-delivery-filters.toml"] {
         let output = check_config(&base.join(config));
         assert!(output.status.success(), "{config}: {}", stderr(&output));
         assert!(output.stderr.is_empty(), "{config}: {}", stderr(&output));
+    }
+    let output = check_config(&base.join("tests/compat/0.1.toml"));
+    let report = stderr(&output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report.matches("warning:").count(), 2, "{report}");
+    for field in ["desktop_exclude", "script_exclude"] {
+        assert!(report.contains(&format!("missing delivery.{field}; using its default")));
     }
 }
 
@@ -141,6 +148,8 @@ fn defaults_each_missing_key_including_absent_sections() {
         "delivery.desktop",
         "delivery.script",
         "delivery.timeout_seconds",
+        "delivery.desktop_exclude",
+        "delivery.script_exclude",
     ] {
         assert!(
             diagnostic.contains(key),
@@ -148,11 +157,11 @@ fn defaults_each_missing_key_including_absent_sections() {
         );
     }
     assert!(!diagnostic.contains("sources.hardware"), "{diagnostic}");
-    assert_eq!(diagnostic.matches("warning:").count(), 9);
+    assert_eq!(diagnostic.matches("warning:").count(), 11);
 }
 
 #[test]
-fn empty_and_uninstalled_default_configs_warn_for_all_ten_keys_without_writing() {
+fn empty_and_uninstalled_default_configs_warn_for_all_keys_without_writing() {
     let dir = tempfile::tempdir().unwrap();
     let default = dir.path().join("syschime/config.toml");
     let output = cli()
@@ -167,7 +176,7 @@ fn empty_and_uninstalled_default_configs_warn_for_all_ten_keys_without_writing()
     for (path, output) in [(default, output), (empty.clone(), check_config(&empty))] {
         let report = stderr(&output);
         assert!(output.status.success(), "{}: {report}", path.display());
-        assert_eq!(report.matches("warning:").count(), 10, "{report}");
+        assert_eq!(report.matches("warning:").count(), 12, "{report}");
         assert!(report.contains("missing sources.hardware; using its default"));
     }
     assert!(fs::read(&empty).unwrap().is_empty());
@@ -235,6 +244,36 @@ fn rejects_unknown_invalid_and_inconsistent_values() {
 }
 
 #[test]
+fn rejects_invalid_delivery_excludes_before_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("excludes.toml");
+    let legacy = include_str!("compat/0.1.toml");
+    for field in ["desktop_exclude", "script_exclude"] {
+        for (invalid, expected) in [
+            ("'usb.added'", "invalid type"),
+            ("['usb.added', true]", "invalid type"),
+            ("['network.dhcp.*']", "unknown event identifier"),
+            ("['usb.unknown']", "unknown event identifier"),
+            ("['usb.added', 'usb.added']", "duplicate event identifier"),
+            ("['syschime.test']", "cannot exclude syschime.test"),
+        ] {
+            fs::write(&path, format!("{legacy}\n{field} = {invalid}\n")).unwrap();
+            let output = check_config(&path);
+            let report = stderr(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{field} = {invalid}: {report}"
+            );
+            assert!(
+                report.contains(field) && report.contains(expected),
+                "{field} = {invalid}: {report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rejects_non_table_config_sections() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("non-table.toml");
@@ -266,7 +305,7 @@ fn accepts_inline_tables_for_config_sections() {
         &path,
         "sources = { hardware = false, network = true, bluetooth = false, power = false }\n\
          battery = { low = 20, critical = 3, full = 90 }\n\
-         delivery = { desktop = true, script = '', timeout_seconds = 1 }\n",
+         delivery = { desktop = true, script = '', timeout_seconds = 1, desktop_exclude = [], script_exclude = [] }\n",
     )
     .unwrap();
     let output = check_config(&path);

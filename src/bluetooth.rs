@@ -13,7 +13,7 @@ use zbus::{
 
 use crate::{
     bus::{Service, Update, transient, verify_sender},
-    event::{Event, Tx},
+    event::{Event, EventKind, Tx},
 };
 
 const BLUEZ: &str = "org.bluez";
@@ -108,7 +108,7 @@ impl Monitor {
             let object = Object { properties };
             if live {
                 events.push(Event::new(
-                    "bluetooth.adapter.added",
+                    EventKind::BluetoothAdapterAdded,
                     "Bluetooth adapter added",
                     object.label(path.as_str()),
                 ));
@@ -124,7 +124,7 @@ impl Monitor {
             // Paired devices are also exported when an adapter starts; that is not a new pairing.
             if live && object.flag("Connected") == Some(true) {
                 events.push(device_event(
-                    "bluetooth.connected",
+                    EventKind::BluetoothConnected,
                     "Bluetooth connected",
                     &object,
                     path.as_str(),
@@ -206,7 +206,7 @@ impl Monitor {
                 device.adapter(device_path.as_str()) != Some(path.as_str())
             });
             events.push(Event::new(
-                "bluetooth.adapter.removed",
+                EventKind::BluetoothAdapterRemoved,
                 "Bluetooth adapter removed",
                 adapter.label(path.as_str()),
             ));
@@ -220,7 +220,7 @@ impl Monitor {
             );
             if connected {
                 events.push(device_event(
-                    "bluetooth.disconnected",
+                    EventKind::BluetoothDisconnected,
                     "Bluetooth disconnected",
                     &device,
                     path.as_str(),
@@ -312,13 +312,13 @@ fn transitions(
     if interface == ADAPTER {
         match (previous.0, object.flag("Powered")) {
             (Some(false), Some(true)) => events.push(device_event(
-                "bluetooth.adapter.powered_on",
+                EventKind::BluetoothAdapterPoweredOn,
                 "Bluetooth adapter powered on",
                 object,
                 path,
             )),
             (Some(true), Some(false)) => events.push(device_event(
-                "bluetooth.adapter.powered_off",
+                EventKind::BluetoothAdapterPoweredOff,
                 "Bluetooth adapter powered off",
                 object,
                 path,
@@ -328,13 +328,13 @@ fn transitions(
     } else {
         match (previous.1, object.flag("Connected")) {
             (None | Some(false), Some(true)) => events.push(device_event(
-                "bluetooth.connected",
+                EventKind::BluetoothConnected,
                 "Bluetooth connected",
                 object,
                 path,
             )),
             (Some(true), Some(false)) => events.push(device_event(
-                "bluetooth.disconnected",
+                EventKind::BluetoothDisconnected,
                 "Bluetooth disconnected",
                 object,
                 path,
@@ -343,13 +343,13 @@ fn transitions(
         }
         match (previous.2, object.flag("Paired")) {
             (Some(false), Some(true)) => events.push(device_event(
-                "bluetooth.paired",
+                EventKind::BluetoothPaired,
                 "Bluetooth paired",
                 object,
                 path,
             )),
             (Some(true), Some(false)) => events.push(device_event(
-                "bluetooth.unpaired",
+                EventKind::BluetoothUnpaired,
                 "Bluetooth pairing removed",
                 object,
                 path,
@@ -360,7 +360,7 @@ fn transitions(
     events
 }
 
-fn device_event(kind: &'static str, title: &'static str, object: &Object, path: &str) -> Event {
+fn device_event(kind: EventKind, title: &'static str, object: &Object, path: &str) -> Event {
     Event::new(kind, title, object.label(path))
 }
 
@@ -381,7 +381,7 @@ fn disconnect_error(label: &str, reason: &str, detail: &str) -> Option<Event> {
         format!("{label}: {description} ({detail})")
     };
     Some(Event::new(
-        "bluetooth.error",
+        EventKind::BluetoothError,
         "Bluetooth connection error",
         body,
     ))
@@ -395,8 +395,11 @@ enum Lookup {
 
 fn paired_removal(device: &Object, path: &str, adapter: Lookup) -> Option<Event> {
     let (kind, title) = match adapter {
-        Lookup::Found(_) => ("bluetooth.unpaired", "Bluetooth pairing removed"),
-        Lookup::Missing => ("bluetooth.device.removed", "Bluetooth device removed"),
+        Lookup::Found(_) => (EventKind::BluetoothUnpaired, "Bluetooth pairing removed"),
+        Lookup::Missing => (
+            EventKind::BluetoothDeviceRemoved,
+            "Bluetooth device removed",
+        ),
         Lookup::Unavailable => return None,
     };
     Some(device_event(kind, title, device, path))
@@ -496,7 +499,7 @@ mod tests {
     }
 
     fn kinds(events: &[Event]) -> Vec<&'static str> {
-        events.iter().map(|event| event.kind).collect()
+        events.iter().map(|event| event.kind.id()).collect()
     }
 
     #[test]
@@ -577,7 +580,7 @@ mod tests {
             );
         }
         let timeout = disconnect_error("Mouse", "org.bluez.Reason.Timeout", "link lost").unwrap();
-        assert_eq!(timeout.kind, "bluetooth.error");
+        assert_eq!(timeout.kind.id(), "bluetooth.error");
         assert!(timeout.body.contains("link lost"));
         assert!(disconnect_error("Mouse", "org.bluez.Reason.Authentication", "").is_some());
     }
@@ -607,13 +610,17 @@ mod tests {
         };
         assert!(paired_removal(&object, PATH, Lookup::Unavailable).is_none());
         assert_eq!(
-            paired_removal(&object, PATH, Lookup::Missing).unwrap().kind,
+            paired_removal(&object, PATH, Lookup::Missing)
+                .unwrap()
+                .kind
+                .id(),
             "bluetooth.device.removed"
         );
         assert_eq!(
             paired_removal(&object, PATH, Lookup::Found(Properties::new()))
                 .unwrap()
-                .kind,
+                .kind
+                .id(),
             "bluetooth.unpaired"
         );
     }

@@ -11,6 +11,7 @@ This is the first version of Syschime for testing on Linux desktops and laptops.
 - Use the configured low battery threshold when a usable percentage is available, while still reporting critical UPower warnings.
 - Report external power connections and disconnections with the system battery percentage when available.
 - Send desktop notifications, run a user-selected executable, or use both outputs.
+  Exclude specific events independently with `delivery.desktop_exclude` and `delivery.script_exclude`; both lists are empty by default.
 - Check your TOML configuration with `syschime --check-config` before starting any monitors.
   Syschime rejects invalid settings and unknown keys and warns when it uses a default for a missing key.
 - Start Syschime with your graphical session using the included systemd user service.

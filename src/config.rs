@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 Kirill Belousov
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use serde::Deserialize;
+
+use crate::event::EventKind;
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -40,6 +43,8 @@ pub struct Delivery {
     pub desktop: bool,
     pub script: PathBuf,
     pub timeout_seconds: u32,
+    desktop_exclude: Vec<String>,
+    script_exclude: Vec<String>,
 }
 
 impl Default for Sources {
@@ -69,13 +74,24 @@ impl Default for Delivery {
             desktop: true,
             script: PathBuf::new(),
             timeout_seconds: 5,
+            desktop_exclude: Vec::new(),
+            script_exclude: Vec::new(),
         }
     }
 }
 
 impl Delivery {
-    pub fn script(&self) -> Option<&Path> {
+    fn script(&self) -> Option<&Path> {
         (!self.script.as_os_str().is_empty()).then_some(self.script.as_path())
+    }
+
+    pub fn desktop_for(&self, kind: EventKind) -> bool {
+        self.desktop && !self.desktop_exclude.iter().any(|id| id == kind.id())
+    }
+
+    pub fn script_for(&self, kind: EventKind) -> Option<&Path> {
+        self.script()
+            .filter(|_| !self.script_exclude.iter().any(|id| id == kind.id()))
     }
 }
 
@@ -122,7 +138,16 @@ fn check_sections(table: &toml::Table, warn: &mut impl FnMut(&str)) -> Result<()
     const SECTIONS: &[(&str, &[&str])] = &[
         ("sources", &["hardware", "network", "bluetooth", "power"]),
         ("battery", &["critical", "low", "full"]),
-        ("delivery", &["desktop", "script", "timeout_seconds"]),
+        (
+            "delivery",
+            &[
+                "desktop",
+                "script",
+                "timeout_seconds",
+                "desktop_exclude",
+                "script_exclude",
+            ],
+        ),
     ];
     // Serde can also deserialize a struct from a positional array.
     for (name, _) in SECTIONS {
@@ -170,11 +195,32 @@ impl Config {
             (1..=60).contains(&delivery.timeout_seconds),
             "delivery.timeout_seconds must be between 1 and 60"
         );
+        validate_excludes("desktop_exclude", &delivery.desktop_exclude)?;
+        validate_excludes("script_exclude", &delivery.script_exclude)?;
         if let Some(script) = delivery.script() {
             validate_script(script)?;
         }
         Ok(())
     }
+}
+
+fn validate_excludes(field: &str, ids: &[String]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        ensure!(
+            id != EventKind::SyschimeTest.id(),
+            "delivery.{field} cannot exclude syschime.test; --test-notification checks every enabled output"
+        );
+        ensure!(
+            EventKind::is_known(id),
+            "delivery.{field}: unknown event identifier {id:?}; use an exact identifier from the README"
+        );
+        ensure!(
+            seen.insert(id),
+            "delivery.{field}: duplicate event identifier {id:?}"
+        );
+    }
+    Ok(())
 }
 
 fn validate_script(path: &Path) -> Result<()> {
@@ -216,23 +262,33 @@ mod tests {
                 desktop: true,
                 script: PathBuf::new(),
                 timeout_seconds: 5,
+                desktop_exclude: Vec::new(),
+                script_exclude: Vec::new(),
             },
         };
         assert_eq!(Config::default(), defaults);
         let no_warning = |key: &str| panic!("unexpected missing key {key}");
+        let mut warnings = Vec::new();
         assert_eq!(
-            parse(include_str!("../tests/compat/0.1.toml"), no_warning).unwrap(),
+            parse(include_str!("../tests/compat/0.1.toml"), |key| {
+                warnings.push(key.to_owned());
+            })
+            .unwrap(),
             defaults
+        );
+        assert_eq!(
+            warnings,
+            ["delivery.desktop_exclude", "delivery.script_exclude"]
         );
         assert_eq!(
             parse(include_str!("../config.toml"), no_warning).unwrap(),
             defaults
         );
-        let mut warnings = Vec::new();
+        warnings.clear();
         assert_eq!(
             parse("", |key| warnings.push(key.to_owned())).unwrap(),
             defaults
         );
-        assert_eq!(warnings.len(), 10);
+        assert_eq!(warnings.len(), 12);
     }
 }

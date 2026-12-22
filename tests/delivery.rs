@@ -85,11 +85,20 @@ fn check_config_does_not_run_hook_and_test_delivers_four_arguments_without_stdin
 }
 
 #[test]
-fn desktop_failure_does_not_prevent_hook_delivery() {
+fn test_notification_tries_both_outputs_even_with_filters_and_a_desktop_error() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let hook = create_hook(dir, "#!/bin/sh\nprintf '%s' \"$1\" > \"$0.out\"\n", 0o700);
     configure(dir, &hook, true, 5);
+    let config = dir.join("config.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace(
+            "desktop_exclude = []",
+            "desktop_exclude = ['network.ip.assigned']",
+        )
+        .replace("script_exclude = []", "script_exclude = ['usb.added']");
+    fs::write(config, text).unwrap();
     let output = command(dir).arg("--test-notification").output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(

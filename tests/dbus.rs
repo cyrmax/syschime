@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 Kirill Belousov
 
-use std::{collections::HashMap, fs, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::HashMap, fs, os::unix::fs::symlink, path::Path, process::Stdio, time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::{StreamExt, TryStreamExt};
@@ -234,6 +236,22 @@ async fn run(
     service: &str,
     scenario: impl AsyncFnOnce(&mut Mock) -> Result<()>,
 ) -> Result<()> {
+    run_with_delivery(
+        source,
+        service,
+        "desktop = true\nscript = ''\ntimeout_seconds = 5\ndesktop_exclude = []\nscript_exclude = []\n",
+        scenario,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn run_with_delivery(
+    source: &str,
+    service: &str,
+    delivery: &str,
+    scenario: impl AsyncFnOnce(&mut Mock) -> Result<()>,
+) -> Result<String> {
     let dir = tempfile::tempdir()?;
     let config = dir.path().join("dbus.conf");
     // No service activation directories or host policy. The daemon creates a unique socket.
@@ -254,7 +272,15 @@ async fn run(
             )
             .await
             .context("registering private D-Bus services")??;
-            exercise(dir.path(), &session_address, source, &mut mock, scenario).await
+            exercise(
+                dir.path(),
+                &session_address,
+                source,
+                delivery,
+                &mut mock,
+                scenario,
+            )
+            .await
         })
         .await
         .context("private session bus")
@@ -263,7 +289,7 @@ async fn run(
     .context("private system bus")
 }
 
-async fn with_bus(config: &Path, run: impl AsyncFnOnce(String) -> Result<()>) -> Result<()> {
+async fn with_bus<T>(config: &Path, run: impl AsyncFnOnce(String) -> Result<T>) -> Result<T> {
     let mut daemon = Command::new("dbus-daemon")
         .arg(format!("--config-file={}", config.display()))
         .args(["--nofork", "--print-address=1"])
@@ -291,12 +317,12 @@ async fn with_bus(config: &Path, run: impl AsyncFnOnce(String) -> Result<()>) ->
     )
 }
 
-fn finish(result: Result<()>, cleanup: Result<()>) -> Result<()> {
+fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
     match (result, cleanup) {
         (Err(error), Err(cleanup)) => {
             Err(error.context(format!("cleanup also failed: {cleanup:#}")))
         }
-        (result, cleanup) => result.and(cleanup),
+        (result, cleanup) => result.and_then(|value| cleanup.map(|()| value)),
     }
 }
 
@@ -304,16 +330,17 @@ async fn exercise(
     dir: &Path,
     session_address: &str,
     source: &str,
+    delivery: &str,
     mock: &mut Mock,
     scenario: impl AsyncFnOnce(&mut Mock) -> Result<()>,
-) -> Result<()> {
+) -> Result<String> {
     let config = dir.join("config.toml");
     fs::write(
         &config,
         format!(
             "[sources]\nhardware = false\nbluetooth = {}\npower = {}\nnetwork = {}\n\
              [battery]\ncritical = 5\nlow = 15\nfull = 100\n\
-             [delivery]\ndesktop = true\nscript = ''\ntimeout_seconds = 5\n",
+             [delivery]\n{delivery}",
             source == "bluetooth",
             source == "power",
             source == "network"
@@ -348,9 +375,10 @@ async fn exercise(
     result.with_context(|| {
         format!(
             "{source} syschime stderr: {}",
-            fs::read_to_string(log).unwrap_or_else(|error| error.to_string())
+            fs::read_to_string(&log).unwrap_or_else(|error| error.to_string())
         )
-    })
+    })?;
+    fs::read_to_string(log).context("read syschime stderr")
 }
 
 async fn shutdown(child: &mut Child) -> Result<()> {
@@ -820,6 +848,177 @@ async fn network_manager_connectivity_reaches_desktop() -> Result<()> {
             .await
     })
     .await
+}
+
+#[tokio::test]
+async fn network_events_are_filtered_independently_for_desktop_and_script() -> Result<()> {
+    const DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
+    const DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
+    const IP_PATH: &str = "/org/freedesktop/NetworkManager/IP4Config/1";
+    const IP_IFACE: &str = "org.freedesktop.NetworkManager.IP4Config";
+
+    let dir = tempfile::tempdir()?;
+    let hook = dir.path().join("record events");
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/append-hook-arguments.sh"),
+        &hook,
+    )?;
+    let script = toml::Value::String(hook.to_str().context("non-UTF-8 test path")?.to_owned());
+    let delivery = format!(
+        "desktop = true\nscript = {script}\ntimeout_seconds = 5\n\
+         desktop_exclude = ['network.ip.assigned', 'network.ip.lost']\n\
+         script_exclude = ['network.connectivity', 'network.ip.lost']\n"
+    );
+
+    run_with_delivery("network", NM, &delivery, async |mock| {
+        let baseline = mock.system.call(NM_PATH, PROPERTIES, "Get").await?;
+        reply_connectivity(mock, &baseline, 1).await?;
+        let devices = mock.system.call(NM_PATH, NM, "GetDevices").await?;
+        mock.system
+            .conn
+            .reply(
+                &devices.header(),
+                &vec![OwnedObjectPath::try_from(DEVICE_PATH)?],
+            )
+            .await?;
+        let device = mock.system.call(DEVICE_PATH, PROPERTIES, "GetAll").await?;
+        ensure!(device.body().deserialize::<&str>()? == DEVICE_IFACE);
+        let ip_reference = |path| -> Result<_> {
+            let value = OwnedValue::try_from(Value::from(OwnedObjectPath::try_from(path)?))?;
+            Ok(("Ip4Config".into(), value))
+        };
+        let baseline = Properties::from([
+            ("Interface".into(), OwnedValue::from(Str::from("test0"))),
+            ip_reference("/")?,
+        ]);
+        mock.system.conn.reply(&device.header(), &baseline).await?;
+
+        // Assignment is script-only; loss is filtered for both outputs.
+        mock.change(
+            DEVICE_PATH,
+            DEVICE_IFACE,
+            Properties::from([ip_reference(IP_PATH)?]),
+        )
+        .await?;
+        let ip = mock.system.call(IP_PATH, PROPERTIES, "Get").await?;
+        ensure!(ip.body().deserialize::<(&str, &str)>()? == (IP_IFACE, "AddressData"));
+        let addresses = Value::from(vec![Properties::from([
+            ("address".into(), OwnedValue::from(Str::from("192.0.2.10"))),
+            ("prefix".into(), 24_u32.into()),
+        ])]);
+        mock.system.conn.reply(&ip.header(), &addresses).await?;
+        mock.change(
+            DEVICE_PATH,
+            DEVICE_IFACE,
+            Properties::from([ip_reference("/")?]),
+        )
+        .await?;
+
+        // Connectivity is desktop-only; failure is delivered to both and marks the end.
+        mock.change(
+            NM_PATH,
+            NM,
+            Properties::from([("Connectivity".into(), 2_u32.into())]),
+        )
+        .await?;
+        mock.system
+            .conn
+            .emit_signal(
+                None::<&str>,
+                DEVICE_PATH,
+                DEVICE_IFACE,
+                "StateChanged",
+                &(120_u32, 70_u32, 5_u32),
+            )
+            .await?;
+        mock.notification("Network connectivity", "Captive portal detected", 1)
+            .await?;
+        mock.notification(
+            "Network connection failed",
+            "test0 (NetworkManager reason 5)",
+            2,
+        )
+        .await
+    })
+    .await?;
+
+    // The harness shuts down after the last notification and waits for the in-flight hook.
+    assert_eq!(
+        fs::read(dir.path().join("record events.out"))?,
+        concat!(
+            "network.ip.assigned\0IP address assigned\0test0 IPv4: 192.0.2.10/24\0normal\0",
+            "network.device.failed\0Network connection failed\0test0 (NetworkManager reason 5)\0critical\0",
+        ).as_bytes()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_desktop_delivery_does_not_clear_a_skipped_hook_error() -> Result<()> {
+    const DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
+    const DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
+
+    let delivery = "desktop = true\nscript = '/bin/false'\ntimeout_seconds = 5\n\
+        desktop_exclude = ['network.device.activated']\n\
+        script_exclude = ['network.connectivity']\n";
+    let log = run_with_delivery("network", NM, delivery, async |mock| {
+        let baseline = mock.system.call(NM_PATH, PROPERTIES, "Get").await?;
+        reply_connectivity(mock, &baseline, 1).await?;
+        let devices = mock.system.call(NM_PATH, NM, "GetDevices").await?;
+        mock.system
+            .conn
+            .reply(
+                &devices.header(),
+                &vec![OwnedObjectPath::try_from(DEVICE_PATH)?],
+            )
+            .await?;
+        let device = mock.system.call(DEVICE_PATH, PROPERTIES, "GetAll").await?;
+        ensure!(device.body().deserialize::<&str>()? == DEVICE_IFACE);
+        let baseline =
+            Properties::from([("Interface".into(), OwnedValue::from(Str::from("test0")))]);
+        mock.system.conn.reply(&device.header(), &baseline).await?;
+
+        for (old, value, text) in [
+            (70_u32, 2_u32, "Captive portal detected"),
+            (30, 4, "Full network connectivity"),
+        ] {
+            mock.system
+                .conn
+                .emit_signal(
+                    None::<&str>,
+                    DEVICE_PATH,
+                    DEVICE_IFACE,
+                    "StateChanged",
+                    &(100_u32, old, 0_u32),
+                )
+                .await?;
+            mock.change(
+                NM_PATH,
+                NM,
+                Properties::from([("Connectivity".into(), value.into())]),
+            )
+            .await?;
+            mock.notification("Network connectivity", text, 1).await?;
+            mock.system
+                .conn
+                .emit_signal(
+                    None::<&str>,
+                    DEVICE_PATH,
+                    DEVICE_IFACE,
+                    "StateChanged",
+                    &(30_u32, 100_u32, 0_u32),
+                )
+                .await?;
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        log.matches("delivery failed: script hook:").count(),
+        1,
+        "{log}"
+    );
+    Ok(())
 }
 
 async fn reply_connectivity(mock: &Mock, call: &Message, value: u32) -> Result<()> {

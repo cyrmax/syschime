@@ -1,0 +1,17 @@
+[sources]
+hardware = true
+network = true
+bluetooth = true
+power = true
+
+[battery]
+critical = 5
+low = 15
+full = 100
+
+[delivery]
+desktop = true
+script = ''
+timeout_seconds = 5
+desktop_exclude = ['network.dhcp.acquired', 'network.ip.assigned']
+script_exclude = ['network.ip.assigned', 'usb.changed']

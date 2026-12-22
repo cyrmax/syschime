@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 
 use crate::config::{Config, Delivery};
-use crate::event::Event;
+use crate::event::{Event, EventKind};
 
 const HELP: &str = "Monitor Linux hardware, network and battery changes and report them
 through desktop notifications or scripts.
@@ -137,13 +137,14 @@ async fn main() -> ExitCode {
         }
         Mode::Test => {
             let event = Event::new(
-                "syschime.test",
+                EventKind::SyschimeTest,
                 "Syschime test notification",
                 "This is a test notification from Syschime.",
             );
             delivery::Deliverer::default()
                 .deliver(&config.delivery, &event)
                 .await
+                .into_result()
         }
         Mode::Run => LocalSet::new().run_until(run(config)).await,
         Mode::Help | Mode::Version => unreachable!(),
@@ -208,7 +209,7 @@ async fn dispatch(
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut deliverer = delivery::Deliverer::default();
-    let mut last_error = None;
+    let mut last_errors = [None, None];
     loop {
         let event = tokio::select! {
             biased;
@@ -218,16 +219,19 @@ async fn dispatch(
                 None => break,
             },
         };
-        let error = deliverer
-            .deliver(&settings, &event)
-            .await
-            .err()
-            .map(|error| format!("{error:#}"));
-        if let Some(message) = &error
-            && error != last_error
+        let outcomes = deliverer.deliver(&settings, &event).await;
+        for (result, last_error) in [outcomes.desktop, outcomes.script]
+            .into_iter()
+            .zip(&mut last_errors)
         {
-            eprintln!("syschime: delivery failed: {message}");
+            let Some(result) = result else { continue };
+            let error = result.err().map(|error| format!("{error:#}"));
+            if let Some(message) = &error
+                && error != *last_error
+            {
+                eprintln!("syschime: delivery failed: {message}");
+            }
+            *last_error = error;
         }
-        last_error = error;
     }
 }

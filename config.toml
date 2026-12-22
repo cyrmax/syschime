@@ -33,3 +33,8 @@ script = ''
 # Allow 1 to 60 seconds for each output to finish.
 # This doesn't affect how long a notification stays on screen.
 timeout_seconds = 5
+
+# Skip exact event identifiers on each output. Empty lists skip nothing.
+# For example: desktop_exclude = ['network.ip.assigned', 'network.ip.lost']
+desktop_exclude = []
+script_exclude = []

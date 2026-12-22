@@ -12,7 +12,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use udev::EventType::{self, Add, Change, Remove};
 
-use crate::event::{Event, Tx};
+use crate::event::{Event, EventKind, Tx};
 
 const DRAIN_BATCH: usize = 64;
 const RECENT_DEVICES: usize = 512;
@@ -104,12 +104,12 @@ struct Notice {
 
 impl Notice {
     fn new(event: Event, path: &Path, action: EventType) -> Self {
-        let usb_parent = matches!(event.kind, "usb.added" | "usb.removed");
+        let usb_parent = matches!(event.kind, EventKind::UsbAdded | EventKind::UsbRemoved);
         let related_usb = if usb_parent {
             Some(path.to_owned())
         } else if matches!(
             event.kind,
-            "hardware.joystick_added" | "hardware.joystick_removed"
+            EventKind::HardwareJoystickAdded | EventKind::HardwareJoystickRemoved
         ) {
             joystick_usb_parent(path).map(Path::to_owned)
         } else {
@@ -482,20 +482,24 @@ impl DeviceState {
 
     fn presence_event(&self, action: EventType, sysname: &str) -> Option<Event> {
         let (kind, title) = match (self.category, action) {
-            (Category::Usb, Add) => ("usb.added", "USB device connected"),
-            (Category::Usb, Remove) => ("usb.removed", "USB device disconnected"),
-            (Category::Disk, Add) => ("storage.added", "Disk connected"),
-            (Category::Disk, Remove) => ("storage.removed", "Disk disconnected"),
-            (Category::Joystick, Add) => ("hardware.joystick_added", "Joystick connected"),
-            (Category::Joystick, Remove) => ("hardware.joystick_removed", "Joystick disconnected"),
-            (Category::Bluetooth, Add) => {
-                ("hardware.bluetooth_added", "Bluetooth controller added")
+            (Category::Usb, Add) => (EventKind::UsbAdded, "USB device connected"),
+            (Category::Usb, Remove) => (EventKind::UsbRemoved, "USB device disconnected"),
+            (Category::Disk, Add) => (EventKind::StorageAdded, "Disk connected"),
+            (Category::Disk, Remove) => (EventKind::StorageRemoved, "Disk disconnected"),
+            (Category::Joystick, Add) => (EventKind::HardwareJoystickAdded, "Joystick connected"),
+            (Category::Joystick, Remove) => {
+                (EventKind::HardwareJoystickRemoved, "Joystick disconnected")
             }
-            (Category::Bluetooth, Remove) => {
-                ("hardware.bluetooth_removed", "Bluetooth controller removed")
-            }
-            (Category::Pci, Add) => ("hardware.pci_added", "PCI device added"),
-            (Category::Pci, Remove) => ("hardware.pci_removed", "PCI device removed"),
+            (Category::Bluetooth, Add) => (
+                EventKind::HardwareBluetoothAdded,
+                "Bluetooth controller added",
+            ),
+            (Category::Bluetooth, Remove) => (
+                EventKind::HardwareBluetoothRemoved,
+                "Bluetooth controller removed",
+            ),
+            (Category::Pci, Add) => (EventKind::HardwarePciAdded, "PCI device added"),
+            (Category::Pci, Remove) => (EventKind::HardwarePciRemoved, "PCI device removed"),
             _ => return None,
         };
         Some(Event::new(kind, title, self.describe(sysname)))
@@ -525,7 +529,7 @@ impl DeviceState {
                     return None;
                 }
                 (
-                    "usb.changed",
+                    EventKind::UsbChanged,
                     "USB device state changed",
                     details.join("; "),
                 )
@@ -550,7 +554,7 @@ impl DeviceState {
                     _ => return None,
                 };
                 (
-                    "storage.media_changed",
+                    EventKind::StorageMediaChanged,
                     "Disk media changed",
                     detail.to_owned(),
                 )
@@ -565,7 +569,7 @@ impl DeviceState {
                     RadioState::HardwareBlocked => "Blocked by hardware switch",
                 };
                 (
-                    "hardware.rfkill_changed",
+                    EventKind::HardwareRfkillChanged,
                     "Radio switch changed",
                     detail.to_owned(),
                 )
@@ -733,11 +737,14 @@ mod tests {
             tracker.seed(receiver);
             let mut add = seen(Add, joystick, Signal::None);
             add.path = path;
-            assert_eq!(tracker.handle(add).unwrap().kind, "hardware.joystick_added");
+            assert_eq!(
+                tracker.handle(add).unwrap().kind.id(),
+                "hardware.joystick_added"
+            );
             let mut remove = seen(Remove, None, Signal::None);
             remove.path = path;
             assert_eq!(
-                tracker.handle(remove).unwrap().kind,
+                tracker.handle(remove).unwrap().kind.id(),
                 "hardware.joystick_removed"
             );
         }
@@ -763,9 +770,9 @@ mod tests {
         );
         let notice = |kind, path, action| Notice::new(Event::new(kind, "", ""), path, action);
         let mut adds = [
-            notice("usb.added", parent, Add),
-            notice("usb.added", other_parent, Add),
-            notice("hardware.joystick_added", child, Add),
+            notice(EventKind::UsbAdded, parent, Add),
+            notice(EventKind::UsbAdded, other_parent, Add),
+            notice(EventKind::HardwareJoystickAdded, child, Add),
         ];
         coalesce(&mut adds);
         assert!(adds[0].suppress);
@@ -773,24 +780,24 @@ mod tests {
         assert!(!adds[2].suppress);
 
         let mut removals = [
-            notice("hardware.joystick_removed", child, Remove),
-            notice("usb.removed", parent, Remove),
+            notice(EventKind::HardwareJoystickRemoved, child, Remove),
+            notice(EventKind::UsbRemoved, parent, Remove),
         ];
         coalesce(&mut removals);
         assert!(!removals[0].suppress);
         assert!(removals[1].suppress);
 
         let mut independent = [
-            notice("usb.added", parent, Add),
-            notice("hardware.joystick_removed", child, Remove),
+            notice(EventKind::UsbAdded, parent, Add),
+            notice(EventKind::HardwareJoystickRemoved, child, Remove),
         ];
         coalesce(&mut independent);
         assert!(independent.iter().all(|notice| !notice.suppress));
 
         let mut rapid_replug = [
-            notice("usb.removed", parent, Remove),
-            notice("hardware.joystick_removed", child, Remove),
-            notice("usb.added", parent, Add),
+            notice(EventKind::UsbRemoved, parent, Remove),
+            notice(EventKind::HardwareJoystickRemoved, child, Remove),
+            notice(EventKind::UsbAdded, parent, Add),
         ];
         coalesce(&mut rapid_replug);
         assert!(rapid_replug.iter().all(|notice| !notice.suppress));
@@ -833,14 +840,15 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            tracker.handle(usb(Change, Some(false))).unwrap().kind,
+            tracker.handle(usb(Change, Some(false))).unwrap().kind.id(),
             "usb.changed"
         );
         assert_eq!(
             tracker
                 .handle(radio(Change, RadioState::HardwareBlocked))
                 .unwrap()
-                .kind,
+                .kind
+                .id(),
             "hardware.rfkill_changed"
         );
         let mut remove_parent = seen(Remove, Some(Category::Usb), Signal::None);
@@ -850,7 +858,7 @@ mod tests {
         remove_disk.path = Path::new("/sys/devices/usb3/3-1/block/sdb");
         remove_disk.sysname = "sdb";
         let removed = tracker.handle(remove_disk).unwrap();
-        assert_eq!(removed.kind, "storage.removed");
+        assert_eq!(removed.kind.id(), "storage.removed");
         assert_eq!(removed.body, "Existing drive (sdb)");
     }
 
@@ -871,13 +879,17 @@ mod tests {
             tracker
                 .handle(seen(Add, Some(Category::Usb), Signal::None))
                 .unwrap()
-                .kind,
+                .kind
+                .id(),
             "usb.added"
         );
 
         let mut outside_snapshot = seen(Add, Some(Category::Usb), Signal::None);
         outside_snapshot.path = Path::new("/sys/devices/usb2/2-1");
-        assert_eq!(tracker.handle(outside_snapshot).unwrap().kind, "usb.added");
+        assert_eq!(
+            tracker.handle(outside_snapshot).unwrap().kind.id(),
+            "usb.added"
+        );
     }
 
     #[test]
@@ -894,7 +906,7 @@ mod tests {
             )
         };
         assert!(tracker.handle(usb(true)).is_none());
-        assert_eq!(tracker.handle(usb(false)).unwrap().kind, "usb.changed");
+        assert_eq!(tracker.handle(usb(false)).unwrap().kind.id(), "usb.changed");
 
         let radio = |state| {
             let mut observed = seen(Change, Some(Category::Rfkill), Signal::Radio(state));
@@ -906,7 +918,8 @@ mod tests {
             tracker
                 .handle(radio(RadioState::HardwareBlocked))
                 .unwrap()
-                .kind,
+                .kind
+                .id(),
             "hardware.rfkill_changed"
         );
     }
@@ -929,7 +942,7 @@ mod tests {
         );
         let mut disk = seen(Add, Some(Category::Disk), Signal::None);
         disk.path = Path::new("/sys/devices/usb3/3-1/block/sdb");
-        assert_eq!(tracker.handle(disk).unwrap().kind, "storage.added");
+        assert_eq!(tracker.handle(disk).unwrap().kind.id(), "storage.added");
     }
 
     #[test]
@@ -937,14 +950,17 @@ mod tests {
         let mut tracker = Tracker::default();
         let mut add = seen(Add, Some(Category::Joystick), Signal::None);
         add.label = Some("My Controller".to_owned());
-        assert_eq!(tracker.handle(add).unwrap().kind, "hardware.joystick_added");
+        assert_eq!(
+            tracker.handle(add).unwrap().kind.id(),
+            "hardware.joystick_added"
+        );
         assert!(
             tracker
                 .handle(seen(Add, Some(Category::Joystick), Signal::None))
                 .is_none()
         );
         let removed = tracker.handle(seen(Remove, None, Signal::None)).unwrap();
-        assert_eq!(removed.kind, "hardware.joystick_removed");
+        assert_eq!(removed.kind.id(), "hardware.joystick_removed");
         assert_eq!(removed.body, "My Controller (example0)");
         assert!(
             tracker
@@ -954,7 +970,7 @@ mod tests {
         let mut replug = seen(Add, Some(Category::Bluetooth), Signal::None);
         replug.label = Some("New Controller".to_owned());
         let added = tracker.handle(replug).unwrap();
-        assert_eq!(added.kind, "hardware.bluetooth_added");
+        assert_eq!(added.kind.id(), "hardware.bluetooth_added");
         assert_eq!(added.body, "New Controller (example0)");
     }
 
@@ -972,18 +988,22 @@ mod tests {
             )
         };
         assert_eq!(
-            tracker.handle(usb(Add, Some(true), Some(1))).unwrap().kind,
+            tracker
+                .handle(usb(Add, Some(true), Some(1)))
+                .unwrap()
+                .kind
+                .id(),
             "usb.added"
         );
         assert!(tracker.handle(usb(Change, Some(true), Some(1))).is_none());
         assert!(tracker.handle(usb(Change, None, None)).is_none());
         assert!(tracker.handle(usb(Change, Some(true), Some(1))).is_none());
         let changed = tracker.handle(usb(Change, Some(false), Some(0))).unwrap();
-        assert_eq!(changed.kind, "usb.changed");
+        assert_eq!(changed.kind.id(), "usb.changed");
         assert_eq!(changed.body, "example0: Not authorized; Not configured");
         assert!(tracker.handle(usb(Change, Some(false), Some(0))).is_none());
         assert_eq!(
-            tracker.handle(usb(Remove, None, None)).unwrap().kind,
+            tracker.handle(usb(Remove, None, None)).unwrap().kind.id(),
             "usb.removed"
         );
         assert!(tracker.handle(usb(Change, Some(true), Some(1))).is_none());
@@ -1007,7 +1027,8 @@ mod tests {
             tracker
                 .handle(disk(Add, Some(false), false, Some(99)))
                 .unwrap()
-                .kind,
+                .kind
+                .id(),
             "storage.added"
         );
         assert!(
@@ -1018,7 +1039,7 @@ mod tests {
         let inserted = tracker
             .handle(disk(Change, Some(true), true, Some(100)))
             .unwrap();
-        assert_eq!(inserted.kind, "storage.media_changed");
+        assert_eq!(inserted.kind.id(), "storage.media_changed");
         assert_eq!(inserted.body, "example0: Media inserted");
         assert!(
             tracker
@@ -1063,7 +1084,8 @@ mod tests {
             tracker
                 .handle(disk(Remove, None, false, None))
                 .unwrap()
-                .kind,
+                .kind
+                .id(),
             "storage.removed"
         );
     }
@@ -1118,7 +1140,7 @@ mod tests {
         let switched = tracker
             .handle(radio(Change, RadioState::HardwareBlocked))
             .unwrap();
-        assert_eq!(switched.kind, "hardware.rfkill_changed");
+        assert_eq!(switched.kind.id(), "hardware.rfkill_changed");
         assert_eq!(switched.body, "example0: Blocked by hardware switch");
         assert!(
             tracker
@@ -1169,12 +1191,15 @@ mod tests {
             let path = PathBuf::from(format!("/sys/devices/{index}"));
             let mut add = seen(Add, Some(Category::Pci), Signal::None);
             add.path = &path;
-            assert_eq!(tracker.handle(add).unwrap().kind, "hardware.pci_added");
+            assert_eq!(tracker.handle(add).unwrap().kind.id(), "hardware.pci_added");
         }
         assert_eq!(tracker.recent.len(), RECENT_DEVICES);
         let mut oldest = seen(Remove, Some(Category::Pci), Signal::None);
         oldest.path = Path::new("/sys/devices/0");
-        assert_eq!(tracker.handle(oldest).unwrap().kind, "hardware.pci_removed");
+        assert_eq!(
+            tracker.handle(oldest).unwrap().kind.id(),
+            "hardware.pci_removed"
+        );
         assert_eq!(tracker.recent.len(), RECENT_DEVICES);
     }
 }

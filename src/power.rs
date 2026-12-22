@@ -12,7 +12,7 @@ use zbus::{
 use crate::{
     bus::{Service, Update, transient, verify_sender},
     config::Battery,
-    event::{Event, Tx},
+    event::{Event, EventKind, Tx},
 };
 
 const UPOWER: &str = "org.freedesktop.UPower";
@@ -228,10 +228,10 @@ enum Notice {
 impl Notice {
     fn event(self, label: &str, percent: Option<f64>) -> Event {
         let (kind, title) = match self {
-            Self::Empty => ("battery.empty", "Battery empty"),
-            Self::Critical => ("battery.critical", "Battery critical"),
-            Self::Low => ("battery.low", "Battery low"),
-            Self::Full => ("battery.full", "Battery full"),
+            Self::Empty => (EventKind::BatteryEmpty, "Battery empty"),
+            Self::Critical => (EventKind::BatteryCritical, "Battery critical"),
+            Self::Low => (EventKind::BatteryLow, "Battery low"),
+            Self::Full => (EventKind::BatteryFull, "Battery full"),
         };
         let body =
             percent.map_or_else(|| label.to_owned(), |value| format!("{label}: {value:.1}%"));
@@ -326,8 +326,14 @@ impl LinePower {
 
     fn event(self, percent: Option<f64>) -> Option<Event> {
         let (kind, title) = match self {
-            Self::Online => ("power.external_connected", "External power connected"),
-            Self::Offline => ("power.external_disconnected", "External power disconnected"),
+            Self::Online => (
+                EventKind::PowerExternalConnected,
+                "External power connected",
+            ),
+            Self::Offline => (
+                EventKind::PowerExternalDisconnected,
+                "External power disconnected",
+            ),
             Self::Unknown => return None,
         };
         let body = percent.map_or_else(String::new, |value| format!("Battery: {value:.1}%"));
@@ -876,11 +882,11 @@ mod tests {
         assert!(!last.observe(Offline));
         assert!(last.observe(Online));
         let disconnected = Offline.event(None).unwrap();
-        assert_eq!(disconnected.kind, "power.external_disconnected");
+        assert_eq!(disconnected.kind.id(), "power.external_disconnected");
         assert!(disconnected.body.is_empty());
         assert!(!disconnected.urgent);
         let connected = Online.event(Some(80.0)).unwrap();
-        assert_eq!(connected.kind, "power.external_connected");
+        assert_eq!(connected.kind.id(), "power.external_connected");
         assert_eq!(connected.body, "Battery: 80.0%");
         assert!(!connected.urgent);
     }
@@ -1093,7 +1099,9 @@ mod tests {
             props.insert("Serial".into(), zbus::zvariant::Str::from(serial).into());
             entry.replace(props);
             assert_eq!(
-                entry.evaluate(PATH, SETTINGS, true).map(|event| event.kind),
+                entry
+                    .evaluate(PATH, SETTINGS, true)
+                    .map(|event| event.kind.id()),
                 expected
             );
         }
@@ -1113,7 +1121,10 @@ mod tests {
             SETTINGS,
         );
         assert_eq!(
-            initial.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            initial
+                .iter()
+                .map(|event| event.kind.id())
+                .collect::<Vec<_>>(),
             ["battery.critical"]
         );
 
@@ -1126,7 +1137,10 @@ mod tests {
             SETTINGS,
         );
         assert_eq!(
-            recovered.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            recovered
+                .iter()
+                .map(|event| event.kind.id())
+                .collect::<Vec<_>>(),
             ["battery.empty"]
         );
         assert!(monitor.devices.contains_key(&original));
