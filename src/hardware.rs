@@ -16,6 +16,7 @@ use crate::event::{Event, EventKind, Tx};
 
 const DRAIN_BATCH: usize = 64;
 const RECENT_DEVICES: usize = 512;
+const RECENT_REJECTED: usize = 32;
 const OTHER_SUBSYSTEMS: [&str; 4] = ["input", "bluetooth", "pci", "rfkill"];
 
 pub async fn run(tx: Tx) -> Result<()> {
@@ -58,7 +59,7 @@ pub async fn run(tx: Tx) -> Result<()> {
                     break;
                 }
             };
-            if let Some(seen) = observe(&device, device.event_type()) {
+            if let Some(seen) = observe(&device, device.event_type(), false) {
                 let path = seen.path;
                 let action = seen.action;
                 if let Some(event) = tracker.handle(seen) {
@@ -87,7 +88,7 @@ fn baseline() -> Result<Tracker> {
     }
     let mut tracker = Tracker::default();
     for device in enumerator.scan_devices()? {
-        if let Some(seen) = observe(&device, Add) {
+        if let Some(seen) = observe(&device, Add, true) {
             tracker.seed(seen);
         }
     }
@@ -247,18 +248,35 @@ enum RadioState {
     HardwareBlocked,
 }
 
-fn radio_state(soft: Option<bool>, hard: Option<bool>, legacy: Option<&str>) -> Option<RadioState> {
+fn radio_state(soft: Option<bool>, hard: Option<bool>) -> Option<RadioState> {
     match (soft, hard) {
         (_, Some(true)) => Some(RadioState::HardwareBlocked),
         (Some(true), Some(false)) => Some(RadioState::SoftwareBlocked),
         (Some(false), Some(false)) => Some(RadioState::Unblocked),
-        _ => match legacy {
+        _ => None,
+    }
+}
+
+fn observe_radio<'a>(
+    snapshot: bool,
+    property: impl Fn(&str) -> Option<&'a str>,
+    attr: impl Fn(&str) -> Option<&'a str>,
+) -> Signal {
+    // The kernel puts the state at emission time in the event. Sysfs may have
+    // advanced by the time we receive it; enumeration has no event payload.
+    if !snapshot {
+        let state = match property("RFKILL_STATE") {
             Some("0") => Some(RadioState::SoftwareBlocked),
             Some("1") => Some(RadioState::Unblocked),
             Some("2") => Some(RadioState::HardwareBlocked),
             _ => None,
-        },
+        };
+        if let Some(state) = state {
+            return Signal::Radio(state);
+        }
     }
+    radio_state(parse_bit(attr("soft")), parse_bit(attr("hard")))
+        .map_or(Signal::None, Signal::Radio)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -286,12 +304,12 @@ struct Observation<'a> {
     signal: Signal,
 }
 
-fn observe(device: &udev::Device, action: EventType) -> Option<Observation<'_>> {
+fn observe(device: &udev::Device, action: EventType, snapshot: bool) -> Option<Observation<'_>> {
     if !matches!(action, Add | Remove | Change) {
         return None;
     }
-    let property = |key| device.property_value(key).and_then(OsStr::to_str);
-    let attr = |key| device.attribute_value(key).and_then(OsStr::to_str);
+    let property = |key: &str| device.property_value(key).and_then(OsStr::to_str);
+    let attr = |key: &str| device.attribute_value(key).and_then(OsStr::to_str);
     let subsystem = device.subsystem()?.to_str()?;
     let devtype = device.devtype().and_then(OsStr::to_str);
     let sysname = device.sysname().to_str()?;
@@ -323,18 +341,8 @@ fn observe(device: &udev::Device, action: EventType) -> Option<Observation<'_>> 
                     value => value.parse().ok(),
                 }),
             }),
-            Some(Category::Disk) => Signal::Media(Media {
-                present: (property("ID_CDROM") == Some("1"))
-                    .then(|| property("ID_CDROM_MEDIA") == Some("1")),
-                changed: property("DISK_MEDIA_CHANGE") == Some("1"),
-                sequence: property("DISKSEQ").and_then(|value| value.parse().ok()),
-            }),
-            Some(Category::Rfkill) => radio_state(
-                parse_bit(attr("soft")),
-                parse_bit(attr("hard")),
-                property("RFKILL_STATE"),
-            )
-            .map_or(Signal::None, Signal::Radio),
+            Some(Category::Disk) => observe_media(property),
+            Some(Category::Rfkill) => observe_radio(snapshot, property, attr),
             _ => Signal::None,
         }
     };
@@ -369,6 +377,17 @@ fn observe(device: &udev::Device, action: EventType) -> Option<Observation<'_>> 
     })
 }
 
+fn observe_media<'a>(property: impl Fn(&str) -> Option<&'a str>) -> Signal {
+    Signal::Media(Media {
+        // 60-cdrom_id.rules skips the media probe on an eject request.
+        present: (property("ID_CDROM") == Some("1")
+            && property("DISK_EJECT_REQUEST").is_none_or(str::is_empty))
+        .then(|| property("ID_CDROM_MEDIA") == Some("1")),
+        changed: property("DISK_MEDIA_CHANGE") == Some("1"),
+        sequence: property("DISKSEQ").and_then(|value| value.parse().ok()),
+    })
+}
+
 fn parse_bit(value: Option<&str>) -> Option<bool> {
     match value.map(str::trim) {
         Some("0") => Some(false),
@@ -390,6 +409,14 @@ fn clean_label(text: &str) -> Option<String> {
 #[derive(Default)]
 struct Tracker {
     recent: VecDeque<(PathBuf, DeviceState)>,
+    rejected: VecDeque<(PathBuf, DeviceState)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Retention {
+    Tombstone,
+    Pci,
+    Active,
 }
 
 struct DeviceState {
@@ -421,6 +448,14 @@ impl DeviceState {
         match self.label.as_deref() {
             Some(label) if label != sysname => format!("{label} ({sysname})"),
             _ => sysname.to_owned(),
+        }
+    }
+
+    fn retention(&self) -> Retention {
+        match (self.last_presence, self.category) {
+            (Some(Remove), _) => Retention::Tombstone,
+            (_, Category::Pci) => Retention::Pci,
+            _ => Retention::Active,
         }
     }
 
@@ -598,51 +633,72 @@ fn transition<T: Copy + PartialEq>(current: &mut Option<T>, next: Option<T>) -> 
 }
 
 impl Tracker {
+    fn retain(&mut self, path: PathBuf, state: DeviceState) {
+        if self.recent.len() == RECENT_DEVICES {
+            // Evict the oldest entry in the least valuable class, but don't
+            // let tombstones or PCI traffic displace higher-priority state.
+            let mut priority = state.retention();
+            let mut victim = None;
+            for (index, (_, previous)) in self.recent.iter().enumerate() {
+                let candidate = previous.retention();
+                if candidate < priority || (candidate == priority && victim.is_none()) {
+                    priority = candidate;
+                    victim = Some(index);
+                    if priority == Retention::Tombstone {
+                        break;
+                    }
+                }
+            }
+            let Some(victim) = victim else {
+                // Remember recent rejected paths for deduplication without
+                // displacing any active entry in the main cache.
+                if self.rejected.len() == RECENT_REJECTED {
+                    self.rejected.pop_front();
+                }
+                self.rejected.push_back((path, state));
+                return;
+            };
+            self.recent.remove(victim);
+        }
+        self.recent.push_back((path, state));
+    }
+
     fn seed(&mut self, seen: Observation<'_>) {
         let Some(category) = seen.category else {
             return;
         };
-        if self.recent.len() == RECENT_DEVICES {
-            // Prioritize entries with state or removal metadata which is often lost.
-            if let Some(index) = self
-                .recent
-                .iter()
-                .position(|(_, state)| state.category == Category::Pci)
-            {
-                self.recent.remove(index);
-            } else if category == Category::Pci {
-                return;
-            } else {
-                self.recent.pop_front();
-            }
-        }
         let mut state = DeviceState::new(category);
         state.label = seen.label;
         state.last_presence = Some(Add);
         state.from_snapshot = true;
         state.seed_signal(seen.signal);
-        self.recent.push_back((seen.path.to_owned(), state));
+        self.retain(seen.path.to_owned(), state);
     }
 
     fn handle(&mut self, seen: Observation<'_>) -> Option<Event> {
-        let (path, mut state) = match self.recent.iter().position(|(path, _)| path == seen.path) {
-            Some(index) => self
+        if let Some(index) = self.recent.iter().position(|(path, _)| path == seen.path) {
+            let (path, mut state) = self
                 .recent
                 .remove(index)
-                .expect("index came from this queue"),
-            None => {
+                .expect("index came from this queue");
+            let event = state.process(seen);
+            self.recent.push_back((path, state));
+            return event;
+        }
+        let (path, mut state) =
+            if let Some(index) = self.rejected.iter().position(|(path, _)| path == seen.path) {
+                self.rejected
+                    .remove(index)
+                    .expect("index came from this queue")
+            } else {
                 let category = seen.category?;
                 if seen.action == Change && matches!(seen.signal, Signal::None) {
                     return None;
                 }
-                if self.recent.len() == RECENT_DEVICES {
-                    self.recent.pop_front();
-                }
                 (seen.path.to_owned(), DeviceState::new(category))
-            }
-        };
+            };
         let event = state.process(seen);
-        self.recent.push_back((path, state));
+        self.retain(path, state);
         event
     }
 }
@@ -1111,24 +1167,250 @@ mod tests {
     }
 
     #[test]
+    fn eject_request_does_not_confirm_optical_media_removal() {
+        let disk = |action, properties: &[(&str, &str)]| {
+            let signal = observe_media(|key| {
+                properties
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| *value)
+            });
+            seen(action, Some(Category::Disk), signal)
+        };
+        let mut tracker = Tracker::default();
+        tracker.seed(disk(Add, &[("ID_CDROM", "1"), ("ID_CDROM_MEDIA", "1")]));
+        assert!(
+            tracker
+                .handle(disk(
+                    Change,
+                    &[("ID_CDROM", "1"), ("DISK_EJECT_REQUEST", "1")]
+                ))
+                .is_none()
+        );
+        assert_eq!(
+            tracker
+                .handle(disk(
+                    Change,
+                    &[("ID_CDROM", "1"), ("DISK_MEDIA_CHANGE", "1")]
+                ))
+                .unwrap()
+                .body,
+            "example0: Media removed"
+        );
+    }
+
+    #[test]
+    fn rfkill_preserves_queued_edges_when_sysfs_has_already_advanced() {
+        let mut tracker = Tracker::default();
+        let radio = |action, snapshot, event_state| {
+            let signal = observe_radio(
+                snapshot,
+                |key| (key == "RFKILL_STATE").then_some(event_state),
+                |_| Some("0"),
+            );
+            seen(action, Some(Category::Rfkill), signal)
+        };
+        // A database value from a past event is not the current snapshot.
+        tracker.seed(radio(Add, true, "2"));
+        for (value, expected) in [
+            ("0", "example0: Blocked by software"),
+            ("1", "example0: Unblocked"),
+        ] {
+            assert_eq!(
+                tracker
+                    .handle(radio(Change, false, value))
+                    .map(|event| event.body),
+                Some(expected.to_owned()),
+                "queued RFKILL_STATE={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfkill_reads_sysfs_only_without_valid_live_state() {
+        assert!(matches!(
+            observe_radio(
+                false,
+                |_| Some("2"),
+                |_| panic!("read sysfs for a valid event")
+            ),
+            Signal::Radio(RadioState::HardwareBlocked)
+        ));
+        assert!(matches!(
+            observe_radio(
+                false,
+                |_| Some("invalid"),
+                |key| (key == "hard").then_some("1")
+            ),
+            Signal::Radio(RadioState::HardwareBlocked)
+        ));
+        assert!(matches!(
+            observe_radio(false, |_| None, |_| None),
+            Signal::None
+        ));
+        assert!(matches!(
+            observe_radio(true, |_| Some("1"), |_| None),
+            Signal::None
+        ));
+    }
+
+    #[test]
+    fn full_cache_keeps_active_radio_over_live_pci() {
+        let mut tracker = Tracker::default();
+        let radio = |action, state| seen(action, Some(Category::Rfkill), Signal::Radio(state));
+        tracker.seed(radio(Add, RadioState::Unblocked));
+        for index in 0..RECENT_DEVICES {
+            let path = PathBuf::from(format!("/sys/devices/pci/{index}"));
+            let mut pci = seen(Add, Some(Category::Pci), Signal::None);
+            pci.path = &path;
+            if index < RECENT_DEVICES - 1 {
+                tracker.seed(pci);
+            } else {
+                assert_eq!(tracker.handle(pci).unwrap().kind.id(), "hardware.pci_added");
+            }
+        }
+        assert_eq!(tracker.recent.len(), RECENT_DEVICES);
+        assert_eq!(
+            tracker
+                .handle(radio(Change, RadioState::SoftwareBlocked))
+                .map(|event| event.kind.id()),
+            Some("hardware.rfkill_changed")
+        );
+    }
+
+    fn full_active_cache() -> Tracker {
+        let mut tracker = Tracker::default();
+        for index in 0..RECENT_DEVICES {
+            let path = PathBuf::from(format!("/sys/devices/usb/{index}"));
+            tracker.seed(Observation {
+                path: &path,
+                ..seen(Add, Some(Category::Usb), Signal::None)
+            });
+        }
+        tracker
+    }
+
+    #[test]
+    fn full_active_cache_deduplicates_unretained_pci_and_reports_replug() {
+        let mut tracker = full_active_cache();
+        let pci = |action, category| seen(action, category, Signal::None);
+        let added = || pci(Add, Some(Category::Pci));
+        assert_eq!(
+            tracker.handle(added()).unwrap().kind.id(),
+            "hardware.pci_added"
+        );
+        assert!(tracker.handle(added()).is_none());
+        assert_eq!(
+            tracker.handle(pci(Remove, None)).unwrap().kind.id(),
+            "hardware.pci_removed"
+        );
+        assert!(tracker.handle(pci(Remove, Some(Category::Pci))).is_none());
+        assert_eq!(
+            tracker.handle(added()).unwrap().kind.id(),
+            "hardware.pci_added"
+        );
+        assert!(tracker.handle(added()).is_none());
+        assert!(
+            tracker
+                .handle(Observation {
+                    path: Path::new("/sys/devices/usb/0"),
+                    ..seen(Add, Some(Category::Usb), Signal::None)
+                })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejected_history_is_bounded_and_refreshes_recent_paths() {
+        let mut tracker = full_active_cache();
+        let paths: Vec<_> = (0..=RECENT_REJECTED)
+            .map(|index| PathBuf::from(format!("/sys/devices/pci/{index}")))
+            .collect();
+        let pci = |index: usize| Observation {
+            path: &paths[index],
+            ..seen(Add, Some(Category::Pci), Signal::None)
+        };
+        for index in 0..RECENT_REJECTED {
+            assert!(tracker.handle(pci(index)).is_some());
+        }
+        assert!(tracker.handle(pci(0)).is_none());
+        assert!(tracker.handle(pci(RECENT_REJECTED)).is_some());
+        assert_eq!(tracker.rejected.len(), RECENT_REJECTED);
+        assert_eq!(tracker.recent.len(), RECENT_DEVICES);
+        assert!(tracker.handle(pci(0)).is_none());
+        assert!(tracker.handle(pci(1)).is_some());
+    }
+
+    #[test]
+    fn full_cache_does_not_evict_active_devices_for_tombstones() {
+        let mut tracker = Tracker::default();
+        tracker.seed(seen(
+            Add,
+            Some(Category::Rfkill),
+            Signal::Radio(RadioState::Unblocked),
+        ));
+        for index in 1..RECENT_DEVICES {
+            let path = PathBuf::from(format!("/sys/devices/usb/{index}"));
+            let mut usb = seen(Add, Some(Category::Usb), Signal::None);
+            usb.path = &path;
+            tracker.seed(usb);
+        }
+        let untracked = |action, category| Observation {
+            path: Path::new("/sys/devices/usb/untracked"),
+            ..seen(action, category, Signal::None)
+        };
+        let remove = || untracked(Remove, Some(Category::Usb));
+        assert_eq!(tracker.handle(remove()).unwrap().kind.id(), "usb.removed");
+        assert!(tracker.handle(remove()).is_none());
+        assert_eq!(tracker.recent.len(), RECENT_DEVICES);
+        assert_eq!(
+            tracker
+                .handle(seen(
+                    Change,
+                    Some(Category::Rfkill),
+                    Signal::Radio(RadioState::HardwareBlocked)
+                ))
+                .map(|event| event.kind.id()),
+            Some("hardware.rfkill_changed")
+        );
+
+        // A tombstone from a tracked device still suppresses duplicates until
+        // its slot is needed by another active device.
+        let tracked = || Observation {
+            path: Path::new("/sys/devices/usb/1"),
+            ..seen(Remove, Some(Category::Usb), Signal::None)
+        };
+        assert_eq!(tracker.handle(tracked()).unwrap().kind.id(), "usb.removed");
+        assert!(tracker.handle(tracked()).is_none());
+
+        let mut add = seen(Add, Some(Category::Usb), Signal::None);
+        add.path = Path::new("/sys/devices/usb/new");
+        assert_eq!(tracker.handle(add).unwrap().kind.id(), "usb.added");
+        let mut retained = seen(Add, Some(Category::Usb), Signal::None);
+        retained.path = Path::new("/sys/devices/usb/2");
+        assert!(tracker.handle(retained).is_none());
+
+        assert_eq!(
+            tracker
+                .handle(untracked(Add, Some(Category::Disk)))
+                .unwrap()
+                .kind
+                .id(),
+            "storage.added"
+        );
+        assert_eq!(
+            tracker.handle(untracked(Remove, None)).unwrap().kind.id(),
+            "storage.removed"
+        );
+        assert!(tracker.handle(remove()).is_none());
+    }
+
+    #[test]
     fn rfkill_distinguishes_hardware_and_software_without_reporting_device_nodes() {
         assert_eq!(
-            radio_state(Some(true), Some(true), None),
+            radio_state(Some(true), Some(true)),
             Some(RadioState::HardwareBlocked)
         );
-        assert_eq!(
-            radio_state(None, None, Some("2")),
-            Some(RadioState::HardwareBlocked)
-        );
-        assert_eq!(
-            radio_state(None, None, Some("0")),
-            Some(RadioState::SoftwareBlocked)
-        );
-        assert_eq!(
-            radio_state(None, None, Some("1")),
-            Some(RadioState::Unblocked)
-        );
-        assert_eq!(radio_state(None, None, Some("3")), None);
         let mut tracker = Tracker::default();
         let radio = |action, state| seen(action, Some(Category::Rfkill), Signal::Radio(state));
         assert!(tracker.handle(radio(Add, RadioState::Unblocked)).is_none());
