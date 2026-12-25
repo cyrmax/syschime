@@ -19,20 +19,27 @@ check:
 	$(CARGO) clippy --locked --all-targets --target-dir "$(CARGO_TARGET_DIR)" -- -D warnings
 	$(CARGO) test --locked --all-targets --target-dir "$(CARGO_TARGET_DIR)"
 
-install: build
-
+# Let Cargo select the binary, including when its config selects a build target.
 install install-files:
 	@set -eu; \
 	if [ "$@" = install ]; then \
-	    binary="$(CARGO_TARGET_DIR)/release/syschime"; \
+	    staging=$$(mktemp -d); \
+	    trap 'rm -rf -- "$$staging"' EXIT; \
+	    $(CARGO) install --quiet --locked --no-track --path . --bin syschime \
+	        --root "$$staging" --target-dir "$(CARGO_TARGET_DIR)"; \
+	    binary="$$staging/bin/syschime"; \
 	    if ! sysroot=$$(RUSTUP_AUTO_INSTALL=0 $(CARGO) rustc --release --frozen \
-	        --target-dir "$(CARGO_TARGET_DIR)" -- --print sysroot) || [ -z "$$sysroot" ]; then \
+	        --bin syschime --target-dir "$(CARGO_TARGET_DIR)" -- --print sysroot) || [ -z "$$sysroot" ]; then \
 	        printf '%s\n' 'Cannot determine the sysroot of the Rust compiler used by Cargo.' >&2; \
 	        exit 1; \
 	    fi; \
 	else \
 	    binary=$$SYSCHIME_BIN; \
 	    sysroot=$${SYSCHIME_RUST_SYSROOT:-}; \
+	fi; \
+	if [ ! -f "$$binary" ] || [ ! -r "$$binary" ] || [ ! -s "$$binary" ]; then \
+	    printf 'Syschime binary missing, unreadable or empty: %s\n' "$$binary" >&2; \
+	    exit 1; \
 	fi; \
 	std=$${RUST_STD_NOTICE:-}; unicode=$${RUST_UNICODE_NOTICE:-}; \
 	if [ -z "$$std" ] || [ -z "$$unicode" ]; then \

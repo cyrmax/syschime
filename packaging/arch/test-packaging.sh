@@ -242,13 +242,16 @@ cat > "$work/cargo" <<'EOF'
 set -euo pipefail
 printf '%s\n' "$1" >> "$TEST_CARGO_LOG"
 case $1 in
-  build)
-    [[ $# == 5 && $2 == --release && $3 == --locked && $4 == --target-dir ]]
-    install -Dm755 /usr/bin/true "$5/release/syschime"
+  install)
+    [[ $# == 12 && $2 == --quiet && $3 == --locked && $4 == --no-track &&
+      $5 == --path && $6 == . && $7 == --bin && $8 == syschime && $9 == --root && ${11} == --target-dir ]]
+    if [[ ${TEST_CARGO_SKIP_ARTIFACT:-} != 1 ]]; then
+      install -Dm755 /usr/bin/true "${10}/bin/syschime"
+    fi
     ;;
   rustc)
-    [[ $# == 8 && $2 == --release && $3 == --frozen && $4 == --target-dir ]]
-    [[ -x $5/release/syschime && $6 == -- && $7 == --print && $8 == sysroot ]]
+    [[ $# == 10 && $2 == --release && $3 == --frozen && $4 == --bin && $5 == syschime ]]
+    [[ $6 == --target-dir && $8 == -- && $9 == --print && ${10} == sysroot ]]
     [[ $RUSTUP_AUTO_INSTALL == 0 ]]
     printf '%s\n' "$TEST_RUST_SYSROOT"
     ;;
@@ -266,8 +269,50 @@ public_install() {
 public_install "$work/dry-target" "$work/dry-stage" -n
 [[ ! -e $work/cargo.log && ! -e $work/dry-target && ! -e $work/dry-stage ]]
 public_install "$work/custom target" "$work/public-staged"
-cmp -- "$work/custom target/release/syschime" "$work/public-staged/usr/bin/syschime"
+cmp -- /usr/bin/true "$work/public-staged/usr/bin/syschime"
 check_notices "$work/public-staged" "$std" "$unicode"
+TEST_CARGO_SKIP_ARTIFACT=1 expect_failure public_install "$work/custom target" "$work/no-artifact"
+[[ ! -e $work/no-artifact ]]
+expect_failure make -C "$project" install-files "DESTDIR=$work/no-binary" \
+  "SYSCHIME_BIN=$work/absent" "RUST_STD_NOTICE=$std" "RUST_UNICODE_NOTICE=$unicode"
+[[ ! -e $work/no-binary ]]
+
+# Exercise Cargo's actual output layout with a stale artifact in the other layout.
+fixture=$work/install-fixture
+target="$fixture/custom target"
+mkdir -p -- "$fixture/src" "$fixture/.cargo" "$target/release"
+cp -- "$project"/{Makefile,README.md,config.toml,LICENSE,NOTICE,THIRD-PARTY-NOTICES} "$fixture/"
+mkdir -- "$fixture/packaging"
+cp -- "$project/packaging/syschime.service" "$fixture/packaging/"
+printf '[package]\nname = "syschime"\nversion = "0.1.0"\nedition = "2024"\n' > "$fixture/Cargo.toml"
+printf 'fn main() { println!("fresh binary"); }\n' > "$fixture/src/main.rs"
+(cd -- "$fixture" && cargo generate-lockfile --offline)
+host=$(rustc -vV | sed -n 's/^host: //p')
+[[ -n $host ]]
+stale=$target/release/syschime
+printf 'stale syschime' > "$stale"
+chmod +x -- "$stale"
+fixture_install() {
+  make -C "$fixture" install "CARGO_TARGET_DIR=$target" "DESTDIR=$1" \
+    "RUST_STD_NOTICE=$std" "RUST_UNICODE_NOTICE=$unicode"
+}
+check_fixture_install() {
+  local staged=$1/usr/bin/syschime fresh=$target/$host/release/syschime
+  if ! cmp -- "$fresh" "$staged"; then
+    printf 'Expected the current Cargo artifact (%s bytes), staged %s bytes: %s\n' \
+      "$(stat -c %s -- "$fresh")" "$(stat -c %s -- "$staged")" "$staged" >&2
+    exit 1
+  fi
+  [[ $(cat -- "$stale") == 'stale syschime' ]]
+}
+CARGO_BUILD_TARGET=host-tuple fixture_install "$work/env-staged"
+check_fixture_install "$work/env-staged"
+printf '[build]\ntarget = "%s"\n' "$host" > "$fixture/.cargo/config.toml"
+(unset CARGO_BUILD_TARGET; fixture_install "$work/config-staged")
+check_fixture_install "$work/config-staged"
+printf '[build]\ntarget = ["%s", "wasm32-unknown-unknown"]\n' "$host" > "$fixture/.cargo/config.toml"
+(unset CARGO_BUILD_TARGET; expect_failure fixture_install "$work/multi-target-staged")
+[[ ! -e $work/multi-target-staged ]]
 
 : > "$unicode"
 expect_failure install_files "$work/rejected" "$sysroot" '' ''
