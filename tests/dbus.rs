@@ -447,6 +447,510 @@ async fn bluetooth_recovers_from_abandoned_snapshot_and_suppresses_duplicates() 
 }
 
 #[tokio::test]
+async fn upower_rejects_a_battery_snapshot_from_a_previous_owner_lifetime() -> Result<()> {
+    for reuse_peer in [true, false] {
+        run("power", UPOWER, async move |mock| {
+            mock.upower_paths(&[AC, BATTERY]).await?;
+            mock.upower_device(AC, line_power(true)).await?;
+            let call = mock.upower_properties(BATTERY).await?;
+            let replacement = if reuse_peer {
+                None
+            } else {
+                Some(Peer::connect(&mock.system_address).await?)
+            };
+            mock.system.conn.release_name(UPOWER).await?;
+            replacement
+                .as_ref()
+                .unwrap_or(&mock.system)
+                .conn
+                .request_name(UPOWER)
+                .await?;
+            mock.system
+                .conn
+                .reply(&call.header(), &battery(2, 5.0))
+                .await?;
+            if let Some(replacement) = replacement {
+                mock.system = replacement;
+            }
+            mock.upower_paths(&[AC, BATTERY]).await?;
+            mock.upower_device(AC, line_power(true)).await?;
+            mock.upower_device(BATTERY, battery(2, 50.0)).await?;
+            mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 15.0))
+                .await?;
+            mock.notification("Battery low", "Laptop battery: 15.0%", 1)
+                .await
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+const MOUSE: &str = "/org/freedesktop/UPower/devices/mouse";
+
+#[tokio::test]
+async fn upower_unavailable_peripheral_does_not_hide_startup_critical() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, BATTERY, MOUSE]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(BATTERY, battery(2, 5.0)).await?;
+        let call = mock.upower_properties(MOUSE).await?;
+        mock.system
+            .conn
+            .reply_error(&call.header(), "org.freedesktop.DBus.Error.NoReply", &())
+            .await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_retries_unknown_supply_on_its_next_signal() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        let mouse = || Properties::from([("Type".into(), 5_u32.into())]);
+        mock.upower_paths(&[AC, MOUSE]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(MOUSE, mouse()).await?;
+        mock.change(AC, BATTERY_INTERFACE, online(false)).await?;
+        mock.upower_paths(&[AC, MOUSE]).await?;
+        mock.upower_device(AC, line_power(false)).await?;
+        let call = mock.upower_properties(MOUSE).await?;
+        mock.system
+            .conn
+            .reply_error(&call.header(), "org.freedesktop.DBus.Error.NoReply", &())
+            .await?;
+        mock.change(
+            MOUSE,
+            BATTERY_INTERFACE,
+            Properties::from([("Percentage".into(), 69.0.into())]),
+        )
+        .await?;
+        for _ in 0..2 {
+            mock.upower_paths(&[AC, MOUSE]).await?;
+            mock.upower_device(AC, line_power(false)).await?;
+            mock.upower_device(MOUSE, mouse()).await?;
+        }
+        mock.upower_device(DISPLAY_DEVICE, Properties::new())
+            .await?;
+        mock.notification("External power disconnected", "", 1)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_startup_snapshot_does_not_invert_queued_charge_changes() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        let call = mock.upower_properties(BATTERY).await?;
+        for percent in [17.0, 5.0] {
+            mock.change(
+                BATTERY,
+                BATTERY_INTERFACE,
+                Properties::from([("Percentage".into(), OwnedValue::from(percent))]),
+            )
+            .await?;
+        }
+        mock.system
+            .conn
+            .reply(&call.header(), &battery(2, 5.0))
+            .await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(3, 0.0))
+            .await?;
+        mock.notification("Battery empty", "Laptop battery: 0.0%", 2)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_reexport_during_restart_preserves_critical_history() -> Result<()> {
+    restart_during_critical(true).await
+}
+
+#[tokio::test]
+async fn upower_falling_charge_during_restart_cannot_rearm_critical() -> Result<()> {
+    restart_during_critical(false).await
+}
+
+async fn restart_during_critical(reexport: bool) -> Result<()> {
+    run("power", UPOWER, async move |mock| {
+        let critical = |percent| {
+            let mut props = battery(2, percent);
+            props.insert("Serial".into(), Str::from("same").into());
+            props.insert("WarningLevel".into(), 1_u32.into());
+            props
+        };
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(BATTERY, critical(5.0)).await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await?;
+        mock.replace_service(UPOWER).await?;
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        let call = mock.upower_properties(BATTERY).await?;
+        if reexport {
+            mock.upower_topology_changed("DeviceAdded", BATTERY).await?;
+        } else {
+            for percent in [4.9, 4.8] {
+                mock.change(
+                    BATTERY,
+                    BATTERY_INTERFACE,
+                    Properties::from([("Percentage".into(), OwnedValue::from(percent))]),
+                )
+                .await?;
+            }
+        }
+        mock.system
+            .conn
+            .reply(&call.header(), &critical(4.8))
+            .await?;
+        if reexport {
+            mock.upower_device(BATTERY, critical(4.8)).await?;
+        }
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(3, 0.0))
+            .await?;
+        mock.notification("Battery empty", "Laptop battery: 0.0%", 2)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_failed_percentage_read_cannot_rearm_critical() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        let mut critical = battery(2, 5.0);
+        critical.insert("WarningLevel".into(), 1_u32.into());
+        mock.upower_device(BATTERY, critical).await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await?;
+        mock.properties_changed(
+            BATTERY,
+            BATTERY_INTERFACE,
+            Properties::new(),
+            &["Percentage"],
+        )
+        .await?;
+        let call = mock.upower_properties(BATTERY).await?;
+        mock.system
+            .conn
+            .reply_error(&call.header(), "org.freedesktop.DBus.Error.NoReply", &())
+            .await?;
+        mock.upower_topology_changed("DeviceAdded", MOUSE).await?;
+        mock.upower_device(MOUSE, Properties::from([("Type".into(), 5_u32.into())]))
+            .await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 5.0))
+            .await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(3, 0.0))
+            .await?;
+        mock.notification("Battery empty", "Laptop battery: 0.0%", 2)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_rechecks_invalidated_charge_after_a_full_listener_queue() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(BATTERY, battery(2, 50.0)).await?;
+        mock.properties_changed(
+            BATTERY,
+            BATTERY_INTERFACE,
+            Properties::new(),
+            &["Percentage"],
+        )
+        .await?;
+        let call = mock.upower_properties(BATTERY).await?;
+        for _ in 0..70 {
+            mock.change(
+                BATTERY,
+                BATTERY_INTERFACE,
+                Properties::from([("UpdateTime".into(), 1_u64.into())]),
+            )
+            .await?;
+        }
+        mock.system
+            .conn
+            .reply(&call.header(), &battery(2, 15.0))
+            .await?;
+        mock.upower_device(BATTERY, battery(2, 5.0)).await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_explicit_critical_survives_a_full_listener_queue() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(BATTERY, battery(2, 50.0)).await?;
+        mock.properties_changed(
+            BATTERY,
+            BATTERY_INTERFACE,
+            Properties::from([("Percentage".into(), 5.0.into())]),
+            &["Model"],
+        )
+        .await?;
+        let call = mock.upower_properties(BATTERY).await?;
+        for _ in 0..70 {
+            mock.change(
+                BATTERY,
+                BATTERY_INTERFACE,
+                Properties::from([("UpdateTime".into(), 1_u64.into())]),
+            )
+            .await?;
+        }
+        mock.system
+            .conn
+            .reply(&call.header(), &battery(2, 5.0))
+            .await?;
+        mock.notification("Battery critical", "battery_BAT0: 5.0%", 2)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn upower_model_read_does_not_overtake_charge_updates() -> Result<()> {
+    run("power", UPOWER, async |mock| {
+        mock.upower_paths(&[AC, BATTERY]).await?;
+        mock.upower_device(AC, line_power(true)).await?;
+        mock.upower_device(BATTERY, battery(2, 20.0)).await?;
+        mock.properties_changed(BATTERY, BATTERY_INTERFACE, Properties::new(), &["Model"])
+            .await?;
+        let call = mock.upower_properties(BATTERY).await?;
+        for percent in [17.0, 5.0] {
+            mock.change(
+                BATTERY,
+                BATTERY_INTERFACE,
+                Properties::from([("Percentage".into(), OwnedValue::from(percent))]),
+            )
+            .await?;
+        }
+        mock.system
+            .conn
+            .reply(&call.header(), &battery(2, 5.0))
+            .await?;
+        mock.change(
+            BATTERY,
+            BATTERY_INTERFACE,
+            Properties::from([
+                ("Percentage".into(), 0.0.into()),
+                ("State".into(), 3_u32.into()),
+            ]),
+        )
+        .await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await?;
+        mock.notification("Battery empty", "Laptop battery: 0.0%", 2)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn bluetooth_adapter_removal_disconnects_children_once_in_either_order() -> Result<()> {
+    const MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
+    const ADAPTER: &str = "org.bluez.Adapter1";
+    const RADIO: &str = "/org/bluez/hci0";
+    for parent_first in [true, false] {
+        run("bluetooth", BLUEZ, async move |mock| {
+            let call = mock.system.call("/", MANAGER, "GetManagedObjects").await?;
+            let objects = ManagedObjects::from([
+                (
+                    OwnedObjectPath::try_from(RADIO)?,
+                    HashMap::from([(ADAPTER.try_into()?, Properties::new())]),
+                ),
+                (
+                    OwnedObjectPath::try_from(HEADSET)?,
+                    HashMap::from([(
+                        DEVICE.try_into()?,
+                        Properties::from([
+                            ("Connected".into(), true.into()),
+                            ("Paired".into(), true.into()),
+                            ("Alias".into(), Str::from("Headset").into()),
+                        ]),
+                    )]),
+                ),
+            ]);
+            mock.system.conn.reply(&call.header(), &objects).await?;
+            let mut removal = None;
+            for parent in [parent_first, !parent_first] {
+                let (path, interface) = if parent {
+                    (RADIO, ADAPTER)
+                } else {
+                    (HEADSET, DEVICE)
+                };
+                mock.system
+                    .conn
+                    .emit_signal(
+                        None::<&str>,
+                        "/",
+                        MANAGER,
+                        "InterfacesRemoved",
+                        &(OwnedObjectPath::try_from(path)?, vec![interface]),
+                    )
+                    .await?;
+                if !parent && !parent_first {
+                    removal = Some(mock.system.call(RADIO, PROPERTIES, "GetAll").await?);
+                }
+            }
+            if let Some(call) = removal {
+                // The path already belongs to a replacement when the old query returns.
+                let interfaces = HashMap::from([(ADAPTER, Properties::new())]);
+                mock.system
+                    .conn
+                    .emit_signal(
+                        None::<&str>,
+                        "/",
+                        MANAGER,
+                        "InterfacesAdded",
+                        &(OwnedObjectPath::try_from(RADIO)?, interfaces),
+                    )
+                    .await?;
+                mock.system
+                    .conn
+                    .reply(
+                        &call.header(),
+                        &Properties::from([("Powered".into(), true.into())]),
+                    )
+                    .await?;
+            }
+            mock.notification("Bluetooth disconnected", "Headset", 1)
+                .await?;
+            mock.notification("Bluetooth device removed", "Headset", 1)
+                .await?;
+            mock.notification("Bluetooth adapter removed", "hci0", 1)
+                .await
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bluetooth_removal_during_alias_read_preserves_the_explicit_edge() -> Result<()> {
+    run("bluetooth", BLUEZ, async |mock| {
+        let manager = "org.freedesktop.DBus.ObjectManager";
+        let call = mock.system.call("/", manager, "GetManagedObjects").await?;
+        let path = OwnedObjectPath::try_from(HEADSET)?;
+        let headset = Properties::from([
+            ("Connected".into(), false.into()),
+            ("Name".into(), Str::from("Headset").into()),
+        ]);
+        let objects =
+            ManagedObjects::from([(path.clone(), HashMap::from([(DEVICE.try_into()?, headset)]))]);
+        mock.system.conn.reply(&call.header(), &objects).await?;
+        mock.properties_changed(
+            HEADSET,
+            DEVICE,
+            Properties::from([("Connected".into(), true.into())]),
+            &["Alias"],
+        )
+        .await?;
+        let call = mock.system.call(HEADSET, PROPERTIES, "GetAll").await?;
+        mock.system
+            .conn
+            .emit_signal(
+                None::<&str>,
+                "/",
+                manager,
+                "InterfacesRemoved",
+                &(path, vec![DEVICE]),
+            )
+            .await?;
+        mock.system
+            .conn
+            .reply(
+                &call.header(),
+                &Properties::from([("Alias".into(), Str::from("Replacement").into())]),
+            )
+            .await?;
+        mock.notification("Bluetooth connected", "Headset", 1)
+            .await?;
+        mock.notification("Bluetooth disconnected", "Headset", 1)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn bluetooth_alias_read_preserves_explicit_connection_edges() -> Result<()> {
+    run("bluetooth", BLUEZ, async |mock| {
+        let call = mock
+            .system
+            .call(
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+            )
+            .await?;
+        let headset = || {
+            Properties::from([
+                ("Alias".into(), Str::from("Headset").into()),
+                ("Connected".into(), false.into()),
+            ])
+        };
+        let objects = ManagedObjects::from([(
+            OwnedObjectPath::try_from(HEADSET)?,
+            HashMap::from([(DEVICE.try_into()?, headset())]),
+        )]);
+        mock.system.conn.reply(&call.header(), &objects).await?;
+        let connected = |value: bool| Properties::from([("Connected".into(), value.into())]);
+        mock.properties_changed(HEADSET, DEVICE, connected(true), &["Alias"])
+            .await?;
+        let call = mock.system.call(HEADSET, PROPERTIES, "GetAll").await?;
+        mock.change(HEADSET, DEVICE, connected(false)).await?;
+        mock.system.conn.reply(&call.header(), &headset()).await?;
+        mock.notification("Bluetooth connected", "Headset", 1)
+            .await?;
+        mock.notification("Bluetooth disconnected", "Headset", 1)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn network_connectivity_read_does_not_overtake_explicit_updates() -> Result<()> {
+    run("network", NM, async |mock| {
+        let baseline = mock.system.call(NM_PATH, PROPERTIES, "Get").await?;
+        reply_connectivity(mock, &baseline, 1).await?;
+        let devices = mock.system.call(NM_PATH, NM, "GetDevices").await?;
+        mock.system
+            .conn
+            .reply(&devices.header(), &Vec::<OwnedObjectPath>::new())
+            .await?;
+        mock.properties_changed(NM_PATH, NM, Properties::new(), &["Connectivity"])
+            .await?;
+        let call = mock.system.call(NM_PATH, PROPERTIES, "Get").await?;
+        for value in [2_u32, 4] {
+            mock.change(
+                NM_PATH,
+                NM,
+                Properties::from([("Connectivity".into(), value.into())]),
+            )
+            .await?;
+        }
+        reply_connectivity(mock, &call, 4).await?;
+        mock.notification("Network connectivity", "Captive portal detected", 1)
+            .await?;
+        mock.notification("Network connectivity", "Full network connectivity", 1)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
 async fn upower_battery_thresholds_use_normal_and_critical_urgency() -> Result<()> {
     run("power", UPOWER, async |mock| {
         for _ in 0..2 {
@@ -824,6 +1328,75 @@ async fn upower_owner_change(reuse_peer: bool) -> Result<()> {
             )
             .await?;
         mock.notification("External power connected", "", 1).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn network_discards_addresses_read_across_a_detached_config() -> Result<()> {
+    detach_during_read(false).await
+}
+
+#[tokio::test]
+async fn network_does_not_seed_addresses_from_a_detached_config() -> Result<()> {
+    detach_during_read(true).await
+}
+
+async fn detach_during_read(startup: bool) -> Result<()> {
+    const DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
+    const DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
+    const IP_PATH: &str = "/org/freedesktop/NetworkManager/IP4Config/1";
+    run("network", NM, async move |mock| {
+        let call = mock.system.call(NM_PATH, PROPERTIES, "Get").await?;
+        reply_connectivity(mock, &call, 1).await?;
+        let call = mock.system.call(NM_PATH, NM, "GetDevices").await?;
+        mock.system
+            .conn
+            .reply(
+                &call.header(),
+                &vec![OwnedObjectPath::try_from(DEVICE_PATH)?],
+            )
+            .await?;
+        let call = mock.system.call(DEVICE_PATH, PROPERTIES, "GetAll").await?;
+        let reference = |path| -> Result<_> {
+            Ok((
+                "Ip4Config".into(),
+                OwnedValue::try_from(Value::from(OwnedObjectPath::try_from(path)?))?,
+            ))
+        };
+        let properties = Properties::from([
+            ("Interface".into(), Str::from("test0").into()),
+            reference(if startup { IP_PATH } else { "/" })?,
+        ]);
+        mock.system.conn.reply(&call.header(), &properties).await?;
+        if !startup {
+            mock.change(
+                DEVICE_PATH,
+                DEVICE_IFACE,
+                Properties::from([reference(IP_PATH)?]),
+            )
+            .await?;
+        }
+        let call = mock.system.call(IP_PATH, PROPERTIES, "Get").await?;
+        mock.change(
+            DEVICE_PATH,
+            DEVICE_IFACE,
+            Properties::from([reference("/")?]),
+        )
+        .await?;
+        let addresses = Value::from(vec![Properties::from([
+            ("address".into(), Str::from("192.0.2.10").into()),
+            ("prefix".into(), 24_u32.into()),
+        ])]);
+        mock.system.conn.reply(&call.header(), &addresses).await?;
+        mock.change(
+            NM_PATH,
+            NM,
+            Properties::from([("Connectivity".into(), 2_u32.into())]),
+        )
+        .await?;
+        mock.notification("Network connectivity", "Captive portal detected", 1)
+            .await
     })
     .await
 }

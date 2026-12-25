@@ -3,7 +3,7 @@
 
 use std::{collections::VecDeque, io::ErrorKind, num::NonZeroU32, time::Duration};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::TryStreamExt;
 use tokio::time::Instant;
 use zbus::{
@@ -16,6 +16,14 @@ const DBUS: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const OWNER_CHANGED: &str = "NameOwnerChanged";
 const TIMEOUT: Duration = Duration::from_secs(8);
+
+pub(crate) fn rpc_error(operation: &str, error: zbus::Error) -> anyhow::Error {
+    // Error descriptions from a service can contain raw object identifiers.
+    match error {
+        zbus::Error::MethodError(name, ..) => anyhow!("{operation} ({name})"),
+        _ => anyhow!("{operation} failed"),
+    }
+}
 
 /// A failed read that may succeed on a later service or object update.
 pub fn transient(error: &zbus::Error) -> bool {
@@ -83,14 +91,6 @@ pub struct Service {
 }
 
 impl Service {
-    pub async fn new(name: &'static str) -> Result<Self> {
-        let rule = MatchRule::builder()
-            .msg_type(Type::Signal)
-            .sender(name)?
-            .build();
-        Self::with_rules(name, vec![rule]).await
-    }
-
     pub(crate) async fn with_rules(
         name: &'static str,
         rules: Vec<MatchRule<'static>>,
@@ -104,7 +104,7 @@ impl Service {
         .with_context(|| format!("subscribe to {name}: system D-Bus setup timed out"))?
     }
 
-    async fn subscribe(
+    pub(crate) async fn subscribe(
         name: &'static str,
         listen: Connection,
         connection: Connection,
@@ -229,20 +229,70 @@ impl Service {
         self.recheck.is_some() || self.recheck_after_replay
     }
 
-    /// After an owner barrier, defer an observation until overlapping signals have been replayed.
-    pub(crate) fn defer_recheck_if_queued(
-        &mut self,
+    /// Inspect signals covered by the listener barrier without disturbing replay order.
+    pub(crate) fn queued_signal(
+        &self,
         mut invalidates: impl FnMut(&Message) -> Result<bool>,
     ) -> Result<bool> {
         for message in &self.queued {
             if message.header().sender().map(|sender| sender.as_str()) == self.owner.as_deref()
                 && invalidates(message)?
             {
-                self.recheck_after_replay = true;
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    pub(crate) fn property_queued(&self, path: &str, interface: &str, key: &str) -> Result<bool> {
+        self.property_updates(path, interface, key, 1)
+    }
+
+    /// A snapshot cannot seed the start of a sequence of overlapping changes:
+    /// it may already contain the last value, creating a fictitious reverse edge.
+    pub(crate) fn property_repeated(&self, path: &str, interface: &str, key: &str) -> Result<bool> {
+        self.property_updates(path, interface, key, 2)
+    }
+
+    fn property_updates(
+        &self,
+        path: &str,
+        interface: &str,
+        key: &str,
+        mut remaining: usize,
+    ) -> Result<bool> {
+        if self.queued.len() < remaining {
+            return Ok(false);
+        }
+        self.queued_signal(|message| {
+            let header = message.header();
+            if header.path().map(|p| p.as_str()) != Some(path)
+                || header.interface().map(|i| i.as_str()) != Some("org.freedesktop.DBus.Properties")
+                || header.member().map(|m| m.as_str()) != Some("PropertiesChanged")
+            {
+                return Ok(false);
+            }
+            let body = message.body();
+            let (name, changed, invalidated): (
+                &str,
+                std::collections::HashMap<&str, zbus::zvariant::Value<'_>>,
+                Vec<&str>,
+            ) = body.deserialize()?;
+            if name == interface && (changed.contains_key(key) || invalidated.contains(&key)) {
+                remaining -= 1;
+            }
+            Ok(remaining == 0)
+        })
+    }
+
+    /// After an owner barrier, defer an observation until overlapping signals have been replayed.
+    pub(crate) fn defer_recheck_if_queued(
+        &mut self,
+        invalidates: impl FnMut(&Message) -> Result<bool>,
+    ) -> Result<bool> {
+        let defer = self.queued_signal(invalidates)?;
+        self.recheck_after_replay |= defer;
+        Ok(defer)
     }
 
     /// Validate an observation from the current name lifetime before publishing it.

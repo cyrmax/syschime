@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use zbus::{
-    Connection, MatchRule, Message,
+    MatchRule, Message,
     message::Type,
     zvariant::{OwnedObjectPath, OwnedValue},
 };
@@ -124,12 +124,31 @@ pub async fn run(tx: Tx) -> Result<()> {
                 model = Model::default();
                 continue;
             }
-            Update::Online => {
-                model = Model::baseline(&Reader::new(&service)).await?;
+            Update::Online | Update::Recheck => {
+                let mut candidate = Model::baseline(&mut Reader {
+                    service: &mut service,
+                    initial: true,
+                })
+                .await?;
+                if service.owner_is_current().await? {
+                    candidate.discard_overlaps(&service)?;
+                    model = candidate;
+                } else {
+                    model = Model::default();
+                }
                 continue;
             }
-            Update::Signal(message) => model.on_signal(&Reader::new(&service), &message).await?,
-            Update::Recheck => continue,
+            Update::Signal(message) => {
+                model
+                    .on_signal(
+                        &mut Reader {
+                            service: &mut service,
+                            initial: false,
+                        },
+                        &message,
+                    )
+                    .await?
+            }
         };
         for event in events {
             if tx.send(event).await.is_err() {
@@ -140,20 +159,28 @@ pub async fn run(tx: Tx) -> Result<()> {
 }
 
 struct Reader<'a> {
-    connection: &'a Connection,
-    owner: &'a str,
+    service: &'a mut Service,
+    initial: bool,
 }
 
-impl<'a> Reader<'a> {
-    fn new(service: &'a Service) -> Self {
-        Self {
-            connection: service.connection(),
-            owner: service.owner(),
+impl Reader<'_> {
+    async fn value(
+        &mut self,
+        path: &str,
+        interface: &str,
+        key: &str,
+    ) -> Result<Option<OwnedValue>> {
+        let value = self
+            .read(path, PROPERTIES, "Get", &(interface, key))
+            .await?;
+        if !self.initial && self.service.property_queued(path, interface, key)? {
+            return Ok(None);
         }
+        Ok(value)
     }
 
     async fn read<T, B>(
-        &self,
+        &mut self,
         path: &str,
         interface: &str,
         member: &str,
@@ -165,8 +192,13 @@ impl<'a> Reader<'a> {
     {
         let Ok(result) = tokio::time::timeout(
             Duration::from_secs(5),
-            self.connection
-                .call_method(Some(self.owner), path, Some(interface), member, body),
+            self.service.connection().call_method(
+                Some(self.service.owner()),
+                path,
+                Some(interface),
+                member,
+                body,
+            ),
         )
         .await
         else {
@@ -174,8 +206,14 @@ impl<'a> Reader<'a> {
         };
         match result {
             Ok(message) => {
-                verify_sender(&message, self.owner)
+                verify_sender(&message, self.service.owner())
                     .with_context(|| format!("NetworkManager {interface}.{member}"))?;
+                // Startup is one candidate, checked once after all its reads.
+                if !self.initial
+                    && (!self.service.owner_is_current().await? || self.removed(path)?)
+                {
+                    return Ok(None);
+                }
                 Ok(Some(message.body().deserialize()?))
             }
             Err(error)
@@ -185,17 +223,32 @@ impl<'a> Reader<'a> {
             {
                 Ok(None)
             }
-            Err(error) => {
-                Err(error).with_context(|| format!("NetworkManager {interface}.{member}"))
-            }
+            Err(error) => Err(crate::bus::rpc_error("NetworkManager request", error)),
         }
     }
 
-    async fn property<T>(&self, path: &str, interface: &str, key: &str) -> Result<Option<T>>
+    fn removed(&self, path: &str) -> Result<bool> {
+        self.service.queued_signal(|message| {
+            let header = message.header();
+            Ok(header.interface().map(|name| name.as_str()) == Some(NAME)
+                && header.member().map(|name| name.as_str()) == Some("DeviceRemoved")
+                && message.body().deserialize::<OwnedObjectPath>()?.as_str() == path)
+        })
+    }
+
+    fn reference_changed(&self, device: &str, spec: ConfigSpec) -> Result<bool> {
+        Ok(!self.initial
+            && (self.removed(device)?
+                || self
+                    .service
+                    .property_queued(device, DEVICE, spec.reference)?))
+    }
+
+    async fn property<T>(&mut self, path: &str, interface: &str, key: &str) -> Result<Option<T>>
     where
         T: TryFrom<OwnedValue, Error = zbus::zvariant::Error>,
     {
-        self.read::<OwnedValue, _>(path, PROPERTIES, "Get", &(interface, key))
+        self.value(path, interface, key)
             .await?
             .map(T::try_from)
             .transpose()
@@ -211,7 +264,36 @@ struct Model {
 }
 
 impl Model {
-    async fn baseline(reader: &Reader<'_>) -> Result<Self> {
+    fn discard_overlaps(&mut self, service: &Service) -> Result<()> {
+        if service.property_repeated(ROOT, NAME, "Connectivity")? {
+            self.connectivity = None;
+        }
+        for (path, device) in &mut self.devices {
+            if device.wired && service.property_repeated(path, WIRED, "Carrier")? {
+                device.carrier = None;
+            }
+            if device.wifi && service.property_repeated(path, WIFI, "ActiveAccessPoint")? {
+                device.access_point = None;
+            }
+            for (config, spec) in device.configs.iter_mut().zip(CONFIGS) {
+                if config.path.is_some() && service.property_queued(path, DEVICE, spec.reference)? {
+                    *config = Config::default();
+                } else if let Some(reference) = &config.path
+                    && service.property_repeated(
+                        reference.as_str(),
+                        spec.interface,
+                        spec.property,
+                    )?
+                {
+                    config.value = None;
+                    config.pending = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn baseline(reader: &mut Reader<'_>) -> Result<Self> {
         let mut model = Self {
             connectivity: reader.property(ROOT, NAME, "Connectivity").await?,
             ..Self::default()
@@ -220,7 +302,7 @@ impl Model {
         Ok(model)
     }
 
-    async fn seed_devices(&mut self, reader: &Reader<'_>) -> Result<()> {
+    async fn seed_devices(&mut self, reader: &mut Reader<'_>) -> Result<()> {
         if self.devices_seeded {
             return Ok(());
         }
@@ -237,7 +319,7 @@ impl Model {
         Ok(())
     }
 
-    async fn add_device(&mut self, reader: &Reader<'_>, path: &str) -> Result<bool> {
+    async fn add_device(&mut self, reader: &mut Reader<'_>, path: &str) -> Result<bool> {
         if self.devices.contains_key(path) {
             return Ok(true);
         }
@@ -261,7 +343,11 @@ impl Model {
             .then(|| Event::new(EventKind::NetworkConnectivity, "Network connectivity", body))
     }
 
-    async fn on_signal(&mut self, reader: &Reader<'_>, message: &Message) -> Result<Vec<Event>> {
+    async fn on_signal(
+        &mut self,
+        reader: &mut Reader<'_>,
+        message: &Message,
+    ) -> Result<Vec<Event>> {
         let header = message.header();
         let (Some(path), Some(interface), Some(member)) =
             (header.path(), header.interface(), header.member())
@@ -318,6 +404,7 @@ impl Model {
                     // A config can belong to more than one device. Read once and only
                     // if at least one device still references it.
                     let interested = |device: &Device| device.configs[index].references(path);
+                    let needs_read = !changes.changed.contains_key(spec.property);
                     if !self.devices.values().any(interested) {
                         self.seed_devices(reader).await?;
                     }
@@ -326,11 +413,12 @@ impl Model {
                             changes.read(reader, path, interface, spec.property).await?
                     {
                         let value = Arc::new(spec.decode(value)?);
-                        for device in self
-                            .devices
-                            .values_mut()
-                            .filter(|device| interested(device))
-                        {
+                        for (device_path, device) in &mut self.devices {
+                            if !interested(device)
+                                || (needs_read && reader.reference_changed(device_path, *spec)?)
+                            {
+                                continue;
+                            }
                             events.extend(device.configs[index].set(
                                 &device.name,
                                 *spec,
@@ -372,7 +460,7 @@ impl Changes<'_> {
 
     async fn read(
         &mut self,
-        reader: &Reader<'_>,
+        reader: &mut Reader<'_>,
         path: &str,
         interface: &str,
         key: &str,
@@ -380,9 +468,7 @@ impl Changes<'_> {
         if let Some(value) = self.changed.remove(key) {
             Ok(Some(value))
         } else if self.invalidated.contains(&key) {
-            reader
-                .read(path, PROPERTIES, "Get", &(interface, key))
-                .await
+            reader.value(path, interface, key).await
         } else {
             Ok(None)
         }
@@ -390,7 +476,7 @@ impl Changes<'_> {
 
     async fn get<T>(
         &mut self,
-        reader: &Reader<'_>,
+        reader: &mut Reader<'_>,
         path: &str,
         interface: &str,
         key: &str,
@@ -423,7 +509,7 @@ enum Association {
 }
 
 impl Device {
-    async fn baseline(reader: &Reader<'_>, path: &str) -> Result<Option<Self>> {
+    async fn baseline(reader: &mut Reader<'_>, path: &str) -> Result<Option<Self>> {
         let Some(mut properties) = reader
             .read::<Properties, _>(path, PROPERTIES, "GetAll", &(DEVICE,))
             .await?
@@ -455,7 +541,7 @@ impl Device {
         for (config, spec) in device.configs.iter_mut().zip(CONFIGS) {
             if let Some(reference) = take(&mut properties, spec.reference)? {
                 config
-                    .set_reference(reader, spec, &device.name, reference)
+                    .set_reference(reader, spec, path, &device.name, reference)
                     .await?;
             }
         }
@@ -489,7 +575,7 @@ impl Device {
 
     async fn update(
         &mut self,
-        reader: &Reader<'_>,
+        reader: &mut Reader<'_>,
         path: &str,
         interface: &str,
         changes: &mut Changes<'_>,
@@ -530,7 +616,7 @@ impl Device {
                 if let Some(reference) = changes.get(reader, path, DEVICE, spec.reference).await? {
                     events.extend(
                         config
-                            .set_reference(reader, spec, &self.name, reference)
+                            .set_reference(reader, spec, path, &self.name, reference)
                             .await?,
                     );
                 }
@@ -629,9 +715,9 @@ impl ConfigSpec {
         }
     }
 
-    async fn read(self, reader: &Reader<'_>, path: &str) -> Result<Option<ConfigValue>> {
+    async fn read(self, reader: &mut Reader<'_>, path: &str) -> Result<Option<ConfigValue>> {
         reader
-            .read(path, PROPERTIES, "Get", &(self.interface, self.property))
+            .value(path, self.interface, self.property)
             .await?
             .map(|value| self.decode(value))
             .transpose()
@@ -668,8 +754,9 @@ impl Config {
 
     async fn set_reference(
         &mut self,
-        reader: &Reader<'_>,
+        reader: &mut Reader<'_>,
         spec: ConfigSpec,
+        device_path: &str,
         device: &str,
         path: OwnedObjectPath,
     ) -> Result<Vec<Event>> {
@@ -679,7 +766,14 @@ impl Config {
         }
         self.path = path;
         let value = match &self.path {
-            Some(path) => spec.read(reader, path.as_str()).await?,
+            Some(path) => {
+                let value = spec.read(reader, path.as_str()).await?;
+                if reader.reference_changed(device_path, spec)? {
+                    None
+                } else {
+                    value
+                }
+            }
             None => Some(spec.empty()),
         };
         self.pending = value.is_none();
@@ -807,7 +901,7 @@ mod tests {
             let manager = TestManager::default();
             let connectivity_reads = Arc::clone(&manager.connectivity_reads);
             let device_reads = Arc::clone(&manager.device_reads);
-            let owner = zbus::connection::Builder::address(bus.address.as_str())?
+            let _owner = zbus::connection::Builder::address(bus.address.as_str())?
                 .serve_at(ROOT, manager)?
                 .serve_at(TEST_DEVICE, TestDevice)?
                 .name(NAME)?
@@ -816,18 +910,23 @@ mod tests {
             let connection = zbus::connection::Builder::address(bus.address.as_str())?
                 .build()
                 .await?;
-            let reader = Reader {
-                connection: &connection,
-                owner: owner.unique_name().unwrap().as_str(),
+            let listen = zbus::connection::Builder::address(bus.address.as_str())?
+                .build()
+                .await?;
+            let mut service = Service::subscribe(NAME, listen, connection, rules()?).await?;
+            assert!(matches!(service.next().await?, Update::Online));
+            let mut reader = Reader {
+                service: &mut service,
+                initial: false,
             };
 
-            let mut model = Model::baseline(&reader).await?;
+            let mut model = Model::baseline(&mut reader).await?;
             assert!(!model.devices_seeded);
             assert!(model.devices.is_empty());
             assert_eq!(device_reads.load(Ordering::Relaxed), 1);
 
             let portal = model
-                .on_signal(&reader, &connectivity_signal(Some(2))?)
+                .on_signal(&mut reader, &connectivity_signal(Some(2))?)
                 .await?;
             assert_eq!(portal[0].body, "Captive portal detected");
             assert!(model.devices_seeded);
@@ -840,12 +939,12 @@ mod tests {
             );
 
             let unavailable = model
-                .on_signal(&reader, &connectivity_signal(None)?)
+                .on_signal(&mut reader, &connectivity_signal(None)?)
                 .await?;
             assert!(unavailable.is_empty());
             assert_eq!(connectivity_reads.load(Ordering::Relaxed), 2);
             let disconnected = model
-                .on_signal(&reader, &connectivity_signal(Some(1))?)
+                .on_signal(&mut reader, &connectivity_signal(Some(1))?)
                 .await?;
             assert_eq!(disconnected[0].body, "No network connectivity");
             assert_eq!(device_reads.load(Ordering::Relaxed), 2);

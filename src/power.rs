@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 Kirill Belousov
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Result, anyhow};
 use zbus::{
-    Message,
+    MatchRule, Message,
+    message::Type,
     zvariant::{ObjectPath, OwnedObjectPath, OwnedValue},
 };
 
 use crate::{
-    bus::{Service, Update, transient, verify_sender},
+    bus::{Service, Update, rpc_error, transient, verify_sender},
     config::Battery,
     event::{Event, EventKind, Tx},
 };
@@ -209,9 +213,9 @@ impl Latch {
         if let Some(EarlyCritical::Minimum(minimum)) = self.early_critical {
             // Connecting external power can clear a warning without restoring charge.
             return matches!(reading.warning, Some(Danger::Normal | Danger::Low))
-                && reading
-                    .percent
-                    .is_some_and(|value| value >= rearm.max(minimum + HYSTERESIS));
+                && reading.percent.is_some_and(|value| {
+                    value > minimum && value >= rearm.max(minimum + HYSTERESIS).min(100.0)
+                });
         }
         reading.percent.is_none_or(|value| value >= rearm)
     }
@@ -248,10 +252,13 @@ impl Notice {
 struct Entry {
     properties: Properties,
     latch: Latch,
+    percentage_pending: bool,
+    recheck: bool,
 }
 
 impl Entry {
     fn replace(&mut self, properties: Properties) {
+        self.percentage_pending = false;
         if let (Some(before), Some(after)) = (
             text(&self.properties, "Serial"),
             text(&properties, "Serial"),
@@ -271,7 +278,15 @@ impl Entry {
         {
             self.latch = Latch::default();
         }
-        let reading = Reading::from_properties(&self.properties, settings)?;
+        let mut reading = Reading::from_properties(&self.properties, settings)?;
+        // A missing measurement after invalidation is not evidence that the
+        // device switched to coarse reporting or that its charge recovered.
+        if self.percentage_pending
+            && !matches!(reading.danger, Some(Danger::Critical | Danger::Empty))
+        {
+            reading.danger = None;
+            reading.full = None;
+        }
         let label = text(&self.properties, "Model")
             .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
         self.latch
@@ -344,8 +359,10 @@ impl LinePower {
 #[derive(Default)]
 struct Monitor {
     devices: HashMap<OwnedObjectPath, Entry>,
+    unknown_supplies: HashSet<OwnedObjectPath>,
     needs_baseline: bool,
     external: LinePower,
+    recheck_external: bool,
     warned_external: bool,
     warned_display: bool,
 }
@@ -356,23 +373,42 @@ impl Monitor {
             self.needs_baseline = true;
             return Ok(Vec::new());
         };
-        // A failed read partway through enumeration must not commit a partial baseline.
+        // A failed read makes an offline aggregate uncertain, not the other batteries.
         let mut external = LinePower::Offline;
         let mut snapshot = Vec::new();
+        let mut unknown = HashSet::new();
         for path in paths {
             match get_all(service, path.as_str()).await? {
                 Lookup::Found(properties) => {
-                    external = external.max(LinePower::from_properties(&properties));
+                    let reading = LinePower::from_properties(&properties);
+                    if reading == LinePower::Unknown {
+                        unknown.insert(path.clone());
+                    }
+                    external = external.max(reading);
                     snapshot.push((path, properties));
                 }
-                Lookup::Missing => external = external.max(LinePower::Unknown),
-                Lookup::Unavailable => {
-                    self.needs_baseline = true;
-                    return Ok(Vec::new());
+                unavailable => {
+                    external = external.max(LinePower::Unknown);
+                    unknown.insert(path.clone());
+                    if matches!(unavailable, Lookup::Unavailable) {
+                        snapshot.push((path, Properties::new()));
+                    }
                 }
             }
         }
-        let events = self.install_baseline(snapshot, settings);
+        if !service.owner_is_current().await? {
+            self.needs_baseline = true;
+            return Ok(Vec::new());
+        }
+        let mut current = Vec::with_capacity(snapshot.len());
+        for (path, mut properties) in snapshot {
+            if !replaced(service, &path)? {
+                let pending = discard_overlaps(service, &path, &mut properties)?;
+                current.push((path, properties, pending));
+            }
+        }
+        self.unknown_supplies = unknown;
+        let events = self.install_baseline(current, settings);
         if self.external == LinePower::Unknown {
             // A torn offline baseline would otherwise make the next online read
             // look like a connection even when one supply was online throughout.
@@ -392,14 +428,21 @@ impl Monitor {
 
     fn install_baseline(
         &mut self,
-        snapshot: Vec<(OwnedObjectPath, Properties)>,
+        snapshot: Vec<(OwnedObjectPath, Properties, bool)>,
         settings: Battery,
     ) -> Vec<Event> {
         let mut previous = std::mem::take(&mut self.devices);
         let mut events = Vec::new();
-        for (path, properties) in snapshot {
+        for (path, properties, percentage_pending) in snapshot {
             let mut entry = previous.remove(&path).unwrap_or_default();
-            entry.replace(properties);
+            entry.recheck = false;
+            if properties.is_empty() {
+                // Retain identity and warning history, never stale readings.
+                entry.properties.retain(|key, _| key == "Serial");
+            } else {
+                entry.replace(properties);
+                entry.percentage_pending = percentage_pending;
+            }
             events.extend(entry.evaluate(path.as_str(), settings, true));
             self.devices.insert(path, entry);
         }
@@ -409,24 +452,34 @@ impl Monitor {
 
     async fn refresh(
         &mut self,
-        service: &Service,
+        service: &mut Service,
         path: &ObjectPath<'_>,
         settings: Battery,
     ) -> Result<Vec<Event>> {
         match get_all(service, path.as_str()).await? {
-            Lookup::Found(properties) => {
+            Lookup::Found(mut properties) => {
+                if !service.owner_is_current().await? {
+                    if service.recheck_pending() {
+                        self.devices
+                            .entry(path.to_owned().into())
+                            .or_default()
+                            .recheck = true;
+                    }
+                    return Ok(Vec::new());
+                }
+                if replaced(service, path)? {
+                    return Ok(Vec::new());
+                }
+                let pending = discard_overlaps(service, path, &mut properties)?;
                 let entry = self.devices.entry(path.to_owned().into()).or_default();
                 entry.replace(properties);
+                entry.percentage_pending = pending;
                 Ok(entry
                     .evaluate(path.as_str(), settings, false)
                     .into_iter()
                     .collect())
             }
-            Lookup::Missing => Ok(Vec::new()),
-            Lookup::Unavailable => {
-                self.needs_baseline = true;
-                Ok(Vec::new())
-            }
+            Lookup::Missing | Lookup::Unavailable => Ok(Vec::new()),
         }
     }
 
@@ -489,6 +542,7 @@ impl Monitor {
                     .defer_recheck_if_queued(|message| self.invalidates_offline_sample(message))?)
         }
         .await;
+        self.recheck_external |= service.recheck_pending();
         match valid {
             Ok(valid) => valid,
             Err(error) => {
@@ -499,16 +553,25 @@ impl Monitor {
     }
 
     async fn read_external(&mut self, service: &Service, confirm_offline: bool) -> LinePower {
+        let mut unknown = HashSet::new();
+        let mut reading = None;
         let sample = async {
-            let current = sample_external(service).await?;
+            let current = sample_external(service, &mut unknown, &mut reading).await?;
             if confirm_offline && current == LinePower::Offline {
                 // Sequential reads can straddle a handover between two adapters.
-                sample_external(service).await
+                sample_external(service, &mut unknown, &mut reading).await
             } else {
                 Ok(current)
             }
         };
-        match tokio::time::timeout(POWER_READ_TIMEOUT, sample).await {
+        let result = tokio::time::timeout(POWER_READ_TIMEOUT, sample).await;
+        // A timeout can cancel GetAll before it returns an error. Remember the
+        // affected path, not every peripheral that sends a charge update.
+        unknown.extend(reading);
+        if !unknown.is_empty() || matches!(result, Ok(Ok(LinePower::Online | LinePower::Offline))) {
+            self.unknown_supplies = unknown;
+        }
+        match result {
             Ok(Ok(current)) => current,
             Ok(Err(error)) => {
                 warn_once(&mut self.warned_external, error);
@@ -526,6 +589,7 @@ impl Monitor {
 
     async fn external_change(&mut self, service: &mut Service, settings: Battery) -> Option<Event> {
         if service.recheck_pending() {
+            self.recheck_external = true;
             return None;
         }
         let current = self
@@ -566,6 +630,22 @@ impl Monitor {
         }
     }
 
+    async fn recheck(&mut self, service: &mut Service, settings: Battery) -> Result<Vec<Event>> {
+        let paths: Vec<_> = self
+            .devices
+            .iter_mut()
+            .filter_map(|(path, entry)| std::mem::take(&mut entry.recheck).then(|| path.clone()))
+            .collect();
+        let mut events = Vec::new();
+        for path in paths {
+            events.extend(self.refresh(service, &path, settings).await?);
+        }
+        if std::mem::take(&mut self.recheck_external) {
+            events.extend(self.external_change(service, settings).await);
+        }
+        Ok(events)
+    }
+
     async fn signal(
         &mut self,
         service: &mut Service,
@@ -585,6 +665,7 @@ impl Monitor {
                     return Ok(Vec::new());
                 }
                 let previous_type = self.device_type(&device);
+                let retry = self.unknown_supplies.remove(&device);
                 if self.needs_baseline {
                     let events = self.baseline(service, settings).await?;
                     (
@@ -595,13 +676,15 @@ impl Monitor {
                     self.devices.remove(&device);
                     (
                         Vec::new(),
-                        previous_type.is_none_or(|kind| kind == LINE_POWER),
+                        retry || previous_type.is_none_or(|kind| kind == LINE_POWER),
                     )
                 } else {
                     let events = self.refresh(service, &device, settings).await?;
                     (
                         events,
-                        previous_type == Some(LINE_POWER) || self.may_supply_power(&device),
+                        retry
+                            || previous_type == Some(LINE_POWER)
+                            || self.may_supply_power(&device),
                     )
                 }
             }
@@ -613,17 +696,49 @@ impl Monitor {
                 if interface != DEVICE {
                     return Ok(Vec::new());
                 }
-                let check_external =
-                    self.line_power_properties_changed(path, &changed, &invalidated);
+                let check_external = self.unknown_supplies.contains(path)
+                    || self.line_power_properties_changed(path, &changed, &invalidated);
                 changed.retain(|key, _| KEYS.contains(&key.as_str()));
-                let invalidated = invalidated.iter().any(|key| KEYS.contains(&key.as_str()));
-                let events = if changed.is_empty() && !invalidated {
+                let missing: Vec<_> = invalidated
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|key| KEYS.contains(key) && !changed.contains_key(*key))
+                    .collect();
+                let events = if changed.is_empty() && missing.is_empty() {
                     Vec::new()
                 } else if self.needs_baseline {
                     self.baseline(service, settings).await?
-                } else if invalidated {
-                    self.refresh(service, path, settings).await?
-                } else if let Some(entry) = self.devices.get_mut(path) {
+                } else if let Some(entry) = self.devices.get_mut(path)
+                    && device_kind(&entry.properties).is_some()
+                {
+                    if !missing.is_empty() {
+                        let mut lookup = get_all(service, path.as_str()).await?;
+                        let current =
+                            service.owner_is_current().await? && !replaced(service, path)?;
+                        if !current
+                            && service.recheck_pending()
+                            && missing.iter().any(|key| *key != "Model")
+                        {
+                            entry.recheck = true;
+                        }
+                        // GetAll can already include later changes. Only fill the holes
+                        // in this signal, and leave queued deltas to their own turn.
+                        for key in missing {
+                            if current
+                                && let Lookup::Found(properties) = &mut lookup
+                                && !service.property_queued(path.as_str(), DEVICE, key)?
+                                && let Some(value) = properties.remove(key)
+                            {
+                                changed.insert(key.to_owned(), value);
+                            } else {
+                                entry.percentage_pending |= key == "Percentage";
+                                entry.properties.remove(key);
+                            }
+                        }
+                    }
+                    if changed.contains_key("Percentage") {
+                        entry.percentage_pending = false;
+                    }
                     if let (Some(before), Some(after)) =
                         (text(&entry.properties, "Serial"), text(&changed, "Serial"))
                         && before != after
@@ -681,20 +796,65 @@ async fn device_paths(service: &Service) -> Result<Option<Vec<OwnedObjectPath>>>
     Ok(Some(paths))
 }
 
-async fn sample_external(service: &Service) -> Result<LinePower> {
+fn discard_overlaps(
+    service: &Service,
+    path: &ObjectPath<'_>,
+    properties: &mut Properties,
+) -> Result<bool> {
+    let mut percentage_pending = false;
+    for key in [
+        "Percentage",
+        "WarningLevel",
+        "BatteryLevel",
+        "State",
+        "IsPresent",
+    ] {
+        if service.property_repeated(path.as_str(), DEVICE, key)? {
+            percentage_pending |= key == "Percentage";
+            properties.remove(key);
+        }
+    }
+    Ok(percentage_pending)
+}
+
+fn replaced(service: &Service, path: &ObjectPath<'_>) -> Result<bool> {
+    service.queued_signal(|message| {
+        let header = message.header();
+        // A new owner can re-export the same battery while we enumerate it.
+        // Only a removal ends the old path's lifetime; Serial detects replacements.
+        Ok(header.interface().map(|name| name.as_str()) == Some(UPOWER)
+            && header.path().map(|path| path.as_str()) == Some(ROOT)
+            && header.member().map(|name| name.as_str()) == Some("DeviceRemoved")
+            && message.body().deserialize::<OwnedObjectPath>()?.as_str() == path.as_str())
+    })
+}
+
+async fn sample_external(
+    service: &Service,
+    unknown: &mut HashSet<OwnedObjectPath>,
+    reading: &mut Option<OwnedObjectPath>,
+) -> Result<LinePower> {
     let Some(paths) = device_paths(service).await? else {
         return Ok(LinePower::Unknown);
     };
     let mut external = LinePower::Offline;
     for path in paths {
-        let reading = match get_all(service, path.as_str()).await? {
+        let path = reading.insert(path);
+        let status = match get_all(service, path.as_str()).await? {
             Lookup::Found(properties) => LinePower::from_properties(&properties),
             Lookup::Missing | Lookup::Unavailable => LinePower::Unknown,
         };
-        external = external.max(reading);
+        external = external.max(status);
+        let path = reading.take();
+        if status == LinePower::Unknown {
+            unknown.extend(path);
+        }
         if external == LinePower::Online {
             break;
         }
+    }
+    if external == LinePower::Online {
+        unknown.clear();
     }
     Ok(external)
 }
@@ -751,16 +911,29 @@ fn confirmed_missing(error: &zbus::Error, owner: &str) -> bool {
         && verify_sender(reply, owner).is_ok())
 }
 
-fn rpc_error(operation: &str, error: zbus::Error) -> anyhow::Error {
-    // Error descriptions from a service can contain raw object identifiers.
-    match error {
-        zbus::Error::MethodError(name, ..) => anyhow!("{operation} ({name})"),
-        _ => anyhow!("{operation} failed"),
+fn rules() -> zbus::Result<Vec<MatchRule<'static>>> {
+    let rule = || MatchRule::builder().msg_type(Type::Signal).sender(UPOWER);
+    let mut rules = vec![
+        rule()?
+            .interface(PROPERTIES)?
+            .member("PropertiesChanged")?
+            .arg(0, DEVICE)?
+            .build(),
+    ];
+    for member in ["DeviceAdded", "DeviceRemoved"] {
+        rules.push(
+            rule()?
+                .path(ROOT)?
+                .interface(UPOWER)?
+                .member(member)?
+                .build(),
+        );
     }
+    Ok(rules)
 }
 
 pub async fn run(tx: Tx, settings: Battery) -> Result<()> {
-    let mut service = Service::new(UPOWER).await?;
+    let mut service = Service::with_rules(UPOWER, rules()?).await?;
     let mut monitor = Monitor::default();
     let mut initial = true;
     loop {
@@ -790,14 +963,15 @@ pub async fn run(tx: Tx, settings: Battery) -> Result<()> {
             Update::Offline => Vec::new(),
             Update::Online => {
                 monitor.external = LinePower::Unknown;
+                monitor.recheck_external = false;
                 monitor.baseline(&mut service, settings).await?
             }
+            Update::Signal(_) if monitor.needs_baseline && service.recheck_pending() => Vec::new(),
             Update::Signal(message) => monitor.signal(&mut service, message, settings).await?,
-            Update::Recheck => monitor
-                .external_change(&mut service, settings)
-                .await
-                .into_iter()
-                .collect(),
+            Update::Recheck if monitor.needs_baseline => {
+                monitor.baseline(&mut service, settings).await?
+            }
+            Update::Recheck => monitor.recheck(&mut service, settings).await?,
         };
         for event in events {
             if tx.send(event).await.is_err() {
@@ -989,6 +1163,22 @@ mod tests {
     }
 
     #[test]
+    fn early_critical_can_recover_at_the_charge_ceiling_but_not_without_a_rise() {
+        for (start, expected) in [(99.0, Some(Notice::Critical)), (100.0, None)] {
+            let mut latch = Latch::default();
+            let mut at = |percent, warning: u32| {
+                let mut props = properties(2, 2, percent);
+                props.insert("WarningLevel".into(), warning.into());
+                let reading = Reading::from_properties(&props, SETTINGS).unwrap();
+                latch.update(&reading, SETTINGS, false)
+            };
+            assert_eq!(at(start, 4), Some(Notice::Critical));
+            assert_eq!(at(100.0, 1), Some(Notice::Full));
+            assert_eq!(at(5.0, 1), expected, "minimum {start}%");
+        }
+    }
+
+    #[test]
     fn early_critical_rearms_without_rearming_low_before_its_threshold() {
         let settings = Battery::default();
         let mut latch = Latch::default();
@@ -1115,8 +1305,8 @@ mod tests {
         let added = OwnedObjectPath::try_from("/devices/BAT2").unwrap();
         let initial = monitor.install_baseline(
             vec![
-                (original.clone(), properties(2, 2, 4.0)),
-                (removed.clone(), properties(2, 2, 50.0)),
+                (original.clone(), properties(2, 2, 4.0), false),
+                (removed.clone(), properties(2, 2, 50.0), false),
             ],
             SETTINGS,
         );
@@ -1131,8 +1321,8 @@ mod tests {
         monitor.needs_baseline = true;
         let recovered = monitor.install_baseline(
             vec![
-                (original.clone(), properties(2, 2, 4.0)),
-                (added.clone(), properties(2, 3, 0.0)),
+                (original.clone(), properties(2, 2, 4.0), false),
+                (added.clone(), properties(2, 3, 0.0), false),
             ],
             SETTINGS,
         );
