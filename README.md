@@ -240,6 +240,7 @@ A critical or empty battery can trigger a warning as soon as Syschime starts.
 When precise readings are available, the charge has to move two percentage points back from a threshold before the same threshold alert can repeat.
 For example, with `low = 15`, the charge must recover to 17% before falling back to 15% triggers another low alert.
 If UPower triggers a critical alert early, its warning must clear and the charge must rise two percentage points from the lowest reading since the alert, to at least two points above `critical`, before another critical alert can occur.
+If the lowest reading was above 98%, a rise to 100% is enough.
 Plugging in and unplugging external power without that recovery does not repeat the alert.
 
 ## Run a script
@@ -301,7 +302,10 @@ If a script exceeds `delivery.timeout_seconds` (1–60 seconds), Syschime termin
 
 The timeout applies separately to each output, not to how long a notification stays visible.
 Syschime tries both outputs selected for an event even if one fails.
-It doesn't store or replay events.
+Each output handles events in order, so a slow script normally won't delay desktop notifications and vice versa.
+If either queue fills up, both outputs can fall behind.
+Syschime doesn't save events to disk or replay them after a restart.
+If it can't confirm cleanup after a script fails, it stops starting scripts until you restart Syschime.
 
 ### Choose which events each output receives
 

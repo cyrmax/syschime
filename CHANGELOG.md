@@ -3,6 +3,21 @@
 
 # Changelog
 
+## Unreleased
+
+- Keep desktop notifications and scripts moving independently during short delays.
+  Omit service-provided error details from delivery and network diagnostics.
+- Preserve network, Bluetooth and battery changes that arrive during property reads.
+  Ignore outdated battery readings when UPower restarts.
+- Report critical batteries even when another device is unavailable and retry uncertain power changes when that device reports again.
+  A rise from above 98% to 100% can rearm an early critical warning once UPower clears it.
+- Report Bluetooth disconnections consistently when an adapter disappears.
+  Skip unrelated Bluetooth and power signals before they reach Syschime.
+- Preserve rapid radio changes and protect active device state from PCI traffic.
+  Don't mistake a disc eject request for a confirmed removal.
+- Install the current binary when Cargo uses a custom build target.
+  Ignore prerelease tags when deriving the Arch development package version.
+
 ## 0.1.0
 
 This is the first version of Syschime for testing on Linux desktops and laptops.
