@@ -94,11 +94,23 @@ source=("$_source_subdir::git+$url.git")
 sha256sums=('SKIP')
 
 pkgver() {
-  _enter_source
-  local description count revision
-  if description=$(git describe --tags --long --abbrev=7 --match '[0-9]*.[0-9]*.[0-9]*' 2>/dev/null) &&
-      [[ $description =~ ^([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)-g([0-9a-f]+)$ ]]; then
-    printf '%s.r%s.g%s\n' "${BASH_REMATCH[@]:1}"
+  _enter_source || return
+  local tags tag description count revision
+  local -a matches=()
+  tags=$(git for-each-ref --merged=HEAD --no-color --format='%(refname:lstrip=2)' refs/tags/) || return
+  while IFS= read -r tag; do
+    if [[ $tag =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+      matches+=(--match "$tag")
+    fi
+  done <<< "$tags"
+  if (( ${#matches[@]} )); then
+    description=$(git describe --tags --long --abbrev=7 "${matches[@]}") || return
+    if [[ $description =~ ^([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)-g([0-9a-f]+)$ ]]; then
+      printf '%s.r%s.g%s\n' "${BASH_REMATCH[@]:1}"
+    else
+      printf 'Unexpected git describe output: %s\n' "$description" >&2
+      return 1
+    fi
   else
     count=$(git rev-list --count HEAD) || return
     revision=$(git rev-parse --short=7 HEAD) || return

@@ -66,6 +66,29 @@ mv -- "$work/pristine.tar.gz" "$archive"
     commit --quiet --allow-empty -m after-tag
   next_commit=$(git -C "$repo" rev-parse --short=7 HEAD)
   [[ $(pkgver) == "0.1.0.r1.g$next_commit" ]]
+  git -C "$repo" -c user.name=Tester -c user.email=test@example.invalid -c tag.gpgsign=false \
+    tag -a 0.2.0-rc.1 -m candidate
+  actual=$(pkgver)
+  if [[ $actual != "0.1.0.r1.g$next_commit" ]]; then
+    printf 'A closer RC changed pkgver: expected %s, got %s\n' "0.1.0.r1.g$next_commit" "$actual" >&2
+    exit 1
+  fi
+  expected="0.1.0.r1.g$next_commit"
+  failed=0
+  for setting in column.tag column.ui color.ui; do
+    git -C "$repo" config --local "$setting" always
+    actual=$(pkgver)
+    if [[ $actual != "$expected" ]]; then
+      printf 'Git setting %s=always changed pkgver: expected %s, got %s\n' "$setting" "$expected" "$actual" >&2
+      failed=1
+    fi
+    git -C "$repo" config --local --unset "$setting"
+  done
+  [[ $failed == 0 ]]
+  git -C "$repo" -c user.name=Tester -c user.email=test@example.invalid -c commit.gpgsign=false \
+    commit --quiet --allow-empty -m after-rc
+  git -C "$repo" -c tag.gpgsign=false tag 0.02.0
+  [[ $(pkgver) == "0.1.0.r2.g$(git -C "$repo" rev-parse --short=7 HEAD)" ]]
 )
 
 cp -R -- "$stable" "$work/aur-stable"
