@@ -19,10 +19,10 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 use tokio::task::LocalSet;
 
-use crate::config::{Config, Delivery};
+use crate::config::Config;
 use crate::event::{Event, EventKind};
 
 const HELP: &str = "Monitor Linux hardware, network and battery changes and report them
@@ -160,8 +160,8 @@ async fn run(config: Config) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("listen for SIGINT")?;
     let (tx, rx) = mpsc::channel(32);
-    let (stop, stop_rx) = oneshot::channel();
-    let delivery = dispatch(config.delivery, rx, stop_rx);
+    let (stop, stop_rx) = watch::channel(());
+    let delivery = delivery::dispatch(config.delivery, rx, stop_rx);
     let mut delivery = pin!(delivery);
 
     let result = {
@@ -190,48 +190,14 @@ async fn run(config: Config) -> Result<()> {
         }
         let mut sources = sources;
         tokio::select! {
+            biased;
             _ = terminate.recv() => Ok(()),
             _ = interrupt.recv() => Ok(()),
             result = sources.next() => result.context("no active sources")?,
             () = &mut delivery => bail!("event dispatcher stopped unexpectedly"),
         }
     };
-    // Drop queued events, but allow an in-flight hook to be reaped.
-    stop.send(())
-        .map_err(|()| anyhow::anyhow!("event dispatcher stopped unexpectedly"))?;
+    drop(stop);
     delivery.await;
     result
-}
-
-async fn dispatch(
-    settings: Delivery,
-    mut rx: mpsc::Receiver<Event>,
-    mut stop: oneshot::Receiver<()>,
-) {
-    let mut deliverer = delivery::Deliverer::default();
-    let mut last_errors = [None, None];
-    loop {
-        let event = tokio::select! {
-            biased;
-            _ = &mut stop => break,
-            event = rx.recv() => match event {
-                Some(event) => event,
-                None => break,
-            },
-        };
-        let outcomes = deliverer.deliver(&settings, &event).await;
-        for (result, last_error) in [outcomes.desktop, outcomes.script]
-            .into_iter()
-            .zip(&mut last_errors)
-        {
-            let Some(result) = result else { continue };
-            let error = result.err().map(|error| format!("{error:#}"));
-            if let Some(message) = &error
-                && error != *last_error
-            {
-                eprintln!("syschime: delivery failed: {message}");
-            }
-            *last_error = error;
-        }
-    }
 }

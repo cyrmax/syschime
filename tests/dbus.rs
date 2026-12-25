@@ -869,6 +869,11 @@ async fn network_events_are_filtered_independently_for_desktop_and_script() -> R
          desktop_exclude = ['network.ip.assigned', 'network.ip.lost']\n\
          script_exclude = ['network.connectivity', 'network.ip.lost']\n"
     );
+    let acknowledgement = dir.path().join("record events.out");
+    let expected = concat!(
+        "network.ip.assigned\0IP address assigned\0test0 IPv4: 192.0.2.10/24\0normal\0",
+        "network.device.failed\0Network connection failed\0test0 (NetworkManager reason 5)\0critical\0",
+    ).as_bytes();
 
     run_with_delivery("network", NM, &delivery, async |mock| {
         let baseline = mock.system.call(NM_PATH, PROPERTIES, "Get").await?;
@@ -907,6 +912,8 @@ async fn network_events_are_filtered_independently_for_desktop_and_script() -> R
             ("prefix".into(), 24_u32.into()),
         ])]);
         mock.system.conn.reply(&ip.header(), &addresses).await?;
+        // Detach only after the address assignment has been confirmed and delivered.
+        wait_for_file(&acknowledgement, |data| data.ends_with(b"normal\0")).await?;
         mock.change(
             DEVICE_PATH,
             DEVICE_IFACE,
@@ -938,18 +945,13 @@ async fn network_events_are_filtered_independently_for_desktop_and_script() -> R
             "test0 (NetworkManager reason 5)",
             2,
         )
-        .await
+        .await?;
+        wait_for_file(&acknowledgement, |data| data.len() >= expected.len()).await?;
+        Ok(())
     })
     .await?;
 
-    // The harness shuts down after the last notification and waits for the in-flight hook.
-    assert_eq!(
-        fs::read(dir.path().join("record events.out"))?,
-        concat!(
-            "network.ip.assigned\0IP address assigned\0test0 IPv4: 192.0.2.10/24\0normal\0",
-            "network.device.failed\0Network connection failed\0test0 (NetworkManager reason 5)\0critical\0",
-        ).as_bytes()
-    );
+    assert_eq!(fs::read(acknowledgement)?, expected);
     Ok(())
 }
 
@@ -958,10 +960,18 @@ async fn successful_desktop_delivery_does_not_clear_a_skipped_hook_error() -> Re
     const DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
     const DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
 
-    let delivery = "desktop = true\nscript = '/bin/false'\ntimeout_seconds = 5\n\
-        desktop_exclude = ['network.device.activated']\n\
-        script_exclude = ['network.connectivity']\n";
-    let log = run_with_delivery("network", NM, delivery, async |mock| {
+    let dir = tempfile::tempdir()?;
+    let script = write_delivery_hook(
+        dir.path(),
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$0.out\"\nexit 1\n",
+    )?;
+    let acknowledgement = dir.path().join("delivery-hook.out");
+    let delivery = format!(
+        "desktop = true\nscript = {script}\ntimeout_seconds = 5\n\
+         desktop_exclude = ['network.device.activated']\n\
+         script_exclude = ['network.connectivity']\n"
+    );
+    let log = run_with_delivery("network", NM, &delivery, async |mock| {
         let baseline = mock.system.call(NM_PATH, PROPERTIES, "Get").await?;
         reply_connectivity(mock, &baseline, 1).await?;
         let devices = mock.system.call(NM_PATH, NM, "GetDevices").await?;
@@ -978,10 +988,7 @@ async fn successful_desktop_delivery_does_not_clear_a_skipped_hook_error() -> Re
             Properties::from([("Interface".into(), OwnedValue::from(Str::from("test0")))]);
         mock.system.conn.reply(&device.header(), &baseline).await?;
 
-        for (old, value, text) in [
-            (70_u32, 2_u32, "Captive portal detected"),
-            (30, 4, "Full network connectivity"),
-        ] {
+        for attempt in 1..=3 {
             mock.system
                 .conn
                 .emit_signal(
@@ -989,16 +996,24 @@ async fn successful_desktop_delivery_does_not_clear_a_skipped_hook_error() -> Re
                     DEVICE_PATH,
                     DEVICE_IFACE,
                     "StateChanged",
-                    &(100_u32, old, 0_u32),
+                    &(100_u32, 30_u32, 0_u32),
                 )
                 .await?;
-            mock.change(
-                NM_PATH,
-                NM,
-                Properties::from([("Connectivity".into(), value.into())]),
-            )
+            wait_for_file(&acknowledgement, |data| {
+                data.iter().filter(|&&byte| byte == b'\n').count() >= attempt
+            })
             .await?;
-            mock.notification("Network connectivity", text, 1).await?;
+            if attempt == 2 {
+                // The second hook started after the first error was reported.
+                mock.change(
+                    NM_PATH,
+                    NM,
+                    Properties::from([("Connectivity".into(), 2_u32.into())]),
+                )
+                .await?;
+                mock.notification("Network connectivity", "Captive portal detected", 1)
+                    .await?;
+            }
             mock.system
                 .conn
                 .emit_signal(
@@ -1030,5 +1045,248 @@ async fn reply_connectivity(mock: &Mock, call: &Message, value: u32) -> Result<(
         .conn
         .reply(&call.header(), &Value::U32(value))
         .await?;
+    Ok(())
+}
+
+async fn wait_for_file(path: &Path, ready: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>> {
+    timeout(WAIT, async {
+        loop {
+            match fs::read(path) {
+                Ok(data) if ready(&data) => return Ok(data),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("read hook acknowledgement"),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("waiting for hook acknowledgement at {}", path.display()))?
+}
+
+fn write_delivery_hook(dir: &Path, contents: &str) -> Result<toml::Value> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hook = dir.join("delivery-hook");
+    fs::write(&hook, contents)?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+    Ok(toml::Value::String(
+        hook.to_str().context("non-UTF-8 test path")?.to_owned(),
+    ))
+}
+
+async fn begin_battery_discharge(mock: &mut Mock) -> Result<()> {
+    for _ in 0..2 {
+        mock.upower_paths(&[BATTERY]).await?;
+        mock.upower_device(BATTERY, battery(2, 50.0)).await?;
+    }
+    mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 15.0))
+        .await
+}
+
+#[tokio::test]
+async fn desktop_critical_does_not_wait_for_a_script_only_low_event() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script = write_delivery_hook(
+        dir.path(),
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$0.out\"\nexec sleep 4\n",
+    )?;
+    let delivery = format!(
+        "desktop = true\nscript = {script}\ntimeout_seconds = 1\n\
+         desktop_exclude = ['battery.low']\nscript_exclude = ['battery.critical']\n"
+    );
+    let log = run_with_delivery("power", UPOWER, &delivery, async |mock| {
+        begin_battery_discharge(mock).await?;
+        wait_for_file(&dir.path().join("delivery-hook.out"), |data| {
+            data == b"battery.low"
+        })
+        .await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 5.0))
+            .await?;
+        let prompt = timeout(
+            Duration::from_millis(500),
+            mock.notification("Battery critical", "Laptop battery: 5.0%", 2),
+        )
+        .await;
+        // If this regresses, let the daemon clean up the already-started hook.
+        if prompt.is_err() {
+            mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+                .await?;
+        }
+        prompt.context("desktop critical waited for the script-only low event")?
+    })
+    .await?;
+    ensure!(log.contains("timed out after 1 seconds"), "{log}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_critical_does_not_wait_for_a_desktop_only_low_event() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script = write_delivery_hook(
+        dir.path(),
+        "#!/bin/sh\nprintf '%s %s' \"$1\" \"$4\" > \"$0.out\"\n",
+    )?;
+    let delivery = format!(
+        "desktop = true\nscript = {script}\ntimeout_seconds = 5\n\
+         desktop_exclude = ['battery.critical']\nscript_exclude = ['battery.low']\n"
+    );
+    run_with_delivery("power", UPOWER, &delivery, async |mock| {
+        begin_battery_discharge(mock).await?;
+        let held = mock
+            .desktop
+            .call(NOTIFICATION_PATH, NOTIFICATIONS, "Notify")
+            .await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 5.0))
+            .await?;
+        let acknowledgement = dir.path().join("delivery-hook.out");
+        timeout(
+            Duration::from_secs(2),
+            wait_for_file(&acknowledgement, |data| {
+                data == b"battery.critical critical"
+            }),
+        )
+        .await
+        .context("script critical waited for the held desktop-only Notify")??;
+        mock.desktop.conn.reply(&held.header(), &1_u32).await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_errors_do_not_expose_notification_daemon_text() -> Result<()> {
+    const MARKER: &str = "PRIVATE-Notify-details-xyz";
+    let log = run_with_delivery(
+        "power",
+        UPOWER,
+        "desktop = true\nscript = ''\ntimeout_seconds = 5\ndesktop_exclude = []\nscript_exclude = []\n",
+        async |mock| {
+            begin_battery_discharge(mock).await?;
+            let failed = mock.desktop.call(NOTIFICATION_PATH, NOTIFICATIONS, "Notify").await?;
+            mock.desktop.conn.reply_error(&failed.header(), "org.freedesktop.DBus.Error.Failed", &MARKER).await?;
+            mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 5.0)).await?;
+            mock.notification("Battery critical", "Laptop battery: 5.0%", 2).await
+        },
+    ).await?;
+    ensure!(log.contains("desktop notification"), "{log}");
+    ensure!(!log.contains(MARKER), "Notify leaked its error body: {log}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_finishes_both_active_outputs_without_starting_queued_hooks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script = write_delivery_hook(
+        dir.path(),
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$0.out\"\nif [ \"$1\" = battery.low ]; then\n    printf '%s\\n' \"$$\" > \"$0.pid\"\n    exec sleep 4\nfi\n",
+    )?;
+    let delivery = format!(
+        "desktop = true\nscript = {script}\ntimeout_seconds = 2\n\
+         desktop_exclude = []\nscript_exclude = ['battery.full']\n"
+    );
+    let pid_path = dir.path().join("delivery-hook.pid");
+    let mut pid = None;
+    let log = run_with_delivery("power", UPOWER, &delivery, async |mock| {
+        begin_battery_discharge(mock).await?;
+        mock.notification("Battery low", "Laptop battery: 15.0%", 1)
+            .await?;
+        let data = wait_for_file(&pid_path, |data| data.ends_with(b"\n")).await?;
+        pid = Some(std::str::from_utf8(&data)?.trim().parse::<u32>()?);
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 5.0))
+            .await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(4, 100.0))
+            .await?;
+        // The router cannot reach this desktop-only event until critical is
+        // enqueued for the hook. Leave Notify unanswered through SIGTERM.
+        let held = mock
+            .desktop
+            .call(NOTIFICATION_PATH, NOTIFICATIONS, "Notify")
+            .await
+            .context("wait for the desktop barrier after the critical hook was queued")?;
+        type Notify<'a> = (
+            &'a str,
+            u32,
+            &'a str,
+            &'a str,
+            &'a str,
+            Vec<&'a str>,
+            HashMap<&'a str, Value<'a>>,
+            i32,
+        );
+        let body = held.body();
+        let (_, _, _, title, _, _, _, _): Notify<'_> = body.deserialize()?;
+        ensure!(
+            title == "Battery full",
+            "expected the desktop barrier, got {title:?}"
+        );
+        Ok(())
+    })
+    .await?;
+    ensure!(
+        log.contains("desktop notification: timed out after 2 seconds"),
+        "{log}"
+    );
+    ensure!(
+        log.lines().any(
+            |line| line.starts_with("syschime: delivery failed: script hook:")
+                && line.ends_with(": timed out after 2 seconds")
+        ),
+        "{log}"
+    );
+    ensure!(fs::read(dir.path().join("delivery-hook.out"))? == b"battery.low\n");
+    let pid = pid.context("hook did not acknowledge start")?;
+    ensure!(
+        !Path::new(&format!("/proc/{pid}/stat")).try_exists()?,
+        "hook leader {pid} was not reaped"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hooks_remain_sequential_while_desktop_advances() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script = write_delivery_hook(
+        dir.path(),
+        "#!/bin/sh\n\
+         printf 'start %s\\n' \"$1\" >> \"$0.out\"\n\
+         if [ \"$1\" = battery.low ]; then\n\
+             i=0\n\
+             while [ ! -e \"$0.release\" ] && [ \"$i\" -lt 200 ]; do\n\
+                 sleep 0.02\n\
+                 i=$((i + 1))\n\
+             done\n\
+             [ -e \"$0.release\" ] || exit 23\n\
+         fi\n\
+         printf 'finish %s\\n' \"$1\" >> \"$0.out\"\n",
+    )?;
+    let delivery = format!(
+        "desktop = true\nscript = {script}\ntimeout_seconds = 5\n\
+         desktop_exclude = []\nscript_exclude = []\n"
+    );
+    let log_file = dir.path().join("delivery-hook.out");
+    let expected =
+        b"start battery.low\nfinish battery.low\nstart battery.critical\nfinish battery.critical\n";
+    run_with_delivery("power", UPOWER, &delivery, async |mock| {
+        begin_battery_discharge(mock).await?;
+        mock.notification("Battery low", "Laptop battery: 15.0%", 1)
+            .await?;
+        wait_for_file(&log_file, |data| data.ends_with(b"\n")).await?;
+        mock.change(BATTERY, BATTERY_INTERFACE, battery(2, 5.0))
+            .await?;
+        mock.notification("Battery critical", "Laptop battery: 5.0%", 2)
+            .await?;
+        fs::write(dir.path().join("delivery-hook.release"), b"")?;
+        let actual = wait_for_file(&log_file, |data| data.len() >= expected.len()).await?;
+        assert_eq!(
+            String::from_utf8_lossy(&actual),
+            String::from_utf8_lossy(expected)
+        );
+        Ok(())
+    })
+    .await?;
     Ok(())
 }
