@@ -5,28 +5,17 @@
 
 ## Unreleased
 
-- Keep desktop notifications and scripts moving independently during short delays.
-  Omit service-provided error details from delivery and network diagnostics.
-- Preserve network, Bluetooth and battery changes that arrive during property reads.
-  Ignore outdated battery readings when UPower restarts.
-- Report critical batteries even when another device is unavailable and retry uncertain power changes when that device reports again.
-  A rise from above 98% to 100% can rearm an early critical warning once UPower clears it.
-- Report Bluetooth disconnections consistently when an adapter disappears.
-  Skip unrelated Bluetooth and power signals before they reach Syschime.
-- Preserve rapid radio changes and protect active device state from PCI traffic.
-  Don't mistake a disc eject request for a confirmed removal.
-- Install the current binary when Cargo uses a custom build target.
-  Ignore prerelease tags when deriving the Arch development package version.
-
 ## 0.1.0
 
-This is the first version of Syschime for testing on Linux desktops and laptops.
+Syschime's first release brings hardware, network and battery alerts to Linux desktops and laptops.
 
-- Monitor hardware and storage with udev, networking with NetworkManager, Bluetooth with BlueZ and battery levels with UPower.
-- Use the configured low battery threshold when a usable percentage is available, while still reporting critical UPower warnings.
-- Report external power connections and disconnections with the system battery percentage when available.
-- Send desktop notifications, run a user-selected executable, or use both outputs.
-  Exclude specific events independently with `delivery.desktop_exclude` and `delivery.script_exclude`; both lists are empty by default.
+- Monitor USB devices, storage and radio switches with udev, network connections with NetworkManager and Bluetooth devices with BlueZ.
+- Get low and critical battery alerts for your computer and peripherals through UPower.
+  Syschime uses your thresholds when a charge percentage is available and still reports critical UPower warnings, even if another battery is unavailable.
+- Get notified when you plug in or unplug external power, with the system battery percentage when available.
+- Send desktop notifications, run a script or use both.
+  Each output handles events in order, so a slow script normally won't delay desktop notifications.
+  Filter events separately with `delivery.desktop_exclude` and `delivery.script_exclude`; both lists are empty by default.
 - Check your TOML configuration with `syschime --check-config` before starting any monitors.
   Syschime rejects invalid settings and unknown keys and warns when it uses a default for a missing key.
 - Start Syschime with your graphical session using the included systemd user service.
