@@ -102,7 +102,7 @@ jobs:
           version=$(python3 tools/release/prepare.py "$RUNNER_TEMP/release-assets" "$GITHUB_SHA" "${args[@]}")
           commit=$(git rev-parse HEAD)
           printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
-      - name: Build local and stable Arch packages as an ordinary user
+      - name: Build local, stable and syschime-git Arch packages as an ordinary user
         env:
           VERSION: ${{ steps.prepare.outputs.version }}
         run: |

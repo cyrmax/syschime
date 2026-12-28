@@ -49,7 +49,10 @@ Commit the intended changes before checking the Cargo package so Cargo can verif
 Before tagging, check that the intended commit is on `main` and that both CI jobs passed **on that commit**:
 
 - [ ] `checks` passed, including the staged installation.
-- [ ] `release-assets` passed, including the Arch builds.
+- [ ] `release-assets` passed, including the local, stable and `syschime-git` Arch builds.
+
+CI builds `syschime-git` from the commit under test, not the current tip of `main`.
+Only the stable Arch package goes into the GitHub release.
 
 ## Publish on GitHub
 

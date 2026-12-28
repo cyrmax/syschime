@@ -16,7 +16,7 @@ toolchain_unicode=/usr/share/doc/rustc/licenses/Unicode-3.0.txt
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-mkdir "$work/local" "$work/stable"
+mkdir "$work/local" "$work/stable" "$work/git"
 
 cached_unicode() {
   local cache=$1 member=$2 installed archive metadata match=
@@ -46,17 +46,25 @@ if [[ ! -e $toolchain_unicode && ! -L $toolchain_unicode ]]; then
 fi
 
 inspect_package() {
-  local directory=$1 package
-  local -n result=$2
+  local directory=$1 name=$2 package
+  local -n result=$3
   local packages=("$directory"/syschime-"$version"-*-x86_64.pkg.tar.zst)
+  if [[ $name == syschime-git ]]; then
+    packages=("$directory"/syschime-git-[0-9]*-x86_64.pkg.tar.zst)
+  fi
   if [[ ${#packages[@]} != 1 || ! -f ${packages[0]} ]]; then
-    printf 'Expected one syschime x86_64 package in %s\n' "$directory" >&2
+    printf 'Expected one %s x86_64 package in %s\n' "$name" "$directory" >&2
     return 1
   fi
   package=${packages[0]}
   bsdtar -xOf "$package" .PKGINFO > "$work/pkginfo"
-  grep -Fx 'pkgname = syschime' "$work/pkginfo" >&2
+  grep -Fx "pkgname = $name" "$work/pkginfo" >&2
   grep -Fx 'arch = x86_64' "$work/pkginfo" >&2
+  if [[ $name == syschime-git ]]; then
+    grep -Fx 'provides = syschime' "$work/pkginfo" >&2
+    grep -Fx 'conflict = syschime' "$work/pkginfo" >&2
+    grep -Ex "pkgver = (0|[0-9]+[.][0-9]+[.][0-9]+)[.]r[0-9]+[.]g${commit:0:7}[0-9a-f]*-[0-9.]+" "$work/pkginfo" >&2
+  fi
   mkdir "$directory/unpacked"
   bsdtar -xpf "$package" -C "$directory/unpacked"
   bash tools/release/install-manifest.sh "$directory/unpacked" \
@@ -68,7 +76,7 @@ inspect_package() {
 
 bash packaging/arch/test-packaging.sh
 PKGDEST="$work/local" make arch
-inspect_package "$work/local" main_package
+inspect_package "$work/local" syschime main_package
 
 source_archive="syschime-$version.tar.gz"
 recipes="$work/recipes"
@@ -98,10 +106,28 @@ EOF
   cp "$assets/$source_archive" .
   PKGDEST="$work/stable" SRCDEST="$PWD" makepkg --config "$config" --cleanbuild --clean --noconfirm
 )
-inspect_package "$work/stable" main_package
+inspect_package "$work/stable" syschime main_package
 if ! namcap "$main_package"; then
   printf '%s\n' 'namcap reported problems in the stable package (advisory).' >&2
 fi
+
+# Exercise the unmodified VCS recipe against this checkout, even for a detached
+# PR merge commit. Never fall back to the public repository's default branch.
+commit=$(git rev-parse HEAD)
+(
+  export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=1
+  export GIT_CONFIG_KEY_0="url.file://$PWD.insteadOf"
+  export GIT_CONFIG_VALUE_0=https://github.com/cyrmax/syschime.git
+  cd "$recipes/syschime-git"
+  PKGDEST="$work/git" SRCDEST="$PWD" BUILDDIR="$PWD" makepkg --config "$config" --cleanbuild --noconfirm
+  actual=$(git -C src/syschime rev-parse HEAD)
+  if [[ $actual != "$commit" ]]; then
+    printf 'Expected syschime-git commit %s, built %s\n' "$commit" "$actual" >&2
+    exit 1
+  fi
+)
+inspect_package "$work/git" syschime-git git_package
+
 cp "$main_package" "$assets/"
 (
   cd "$assets"
